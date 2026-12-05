@@ -1,0 +1,140 @@
+"""冒烟测试：python -m unittest discover -s tests -v"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from config import PATTERNS_5, PATTERNS_6, patterns_for  # noqa: E402
+from engine import Board, _slide_left  # noqa: E402
+import model_io  # noqa: E402
+from value import NTupleNetwork  # noqa: E402
+
+try:
+    import core  # noqa: E402
+
+    HAS_CORE = True
+except Exception:  # pragma: no cover - 取决于是否编译了扩展
+    core = None
+    HAS_CORE = False
+
+
+class EngineTests(unittest.TestCase):
+    def test_slide_left(self):
+        cases = [
+            ((2, 2, 0, 0), ((4, 0, 0, 0), 4)),
+            ((2, 2, 2, 2), ((4, 4, 0, 0), 8)),
+            ((2, 0, 2, 4), ((4, 4, 0, 0), 4)),
+            ((4, 4, 8, 8), ((8, 16, 0, 0), 24)),
+            ((0, 0, 0, 0), ((0, 0, 0, 0), 0)),
+        ]
+        for row, expected in cases:
+            self.assertEqual(_slide_left(row), expected, msg=str(row))
+
+    def test_move_directions(self):
+        board = Board([[2, 0, 0, 0], [2, 0, 0, 0], [4, 0, 0, 0], [4, 0, 0, 0]])
+        up, reward, changed = board.move("up")
+        self.assertTrue(changed)
+        self.assertEqual(reward, 12)
+        self.assertEqual(up.grid[0][0], 4)
+        self.assertEqual(up.grid[1][0], 8)
+
+        down, _, changed = board.move("down")
+        self.assertTrue(changed)
+        self.assertEqual(down.grid[2][0], 4)
+        self.assertEqual(down.grid[3][0], 8)
+
+        self.assertFalse(board.move("left")[2])
+        right, _, changed = board.move("right")
+        self.assertTrue(changed)
+        self.assertEqual(right.grid[0][3], 2)
+
+
+class ModelFormatTests(unittest.TestCase):
+    def test_roundtrip_5tuple(self):
+        weights = [np.zeros(16 ** len(p), dtype=np.float32) for p in PATTERNS_5]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "m5.npz")
+            model_io.save_model(path, weights, 5)
+
+            loaded, tuple_len, patterns = model_io.load_model(path)
+            self.assertEqual(tuple_len, 5)
+            self.assertEqual(patterns, PATTERNS_5)
+            self.assertEqual([len(w) for w in loaded], [len(w) for w in weights])
+
+            net = NTupleNetwork.load(path)
+            state = [0] * 16
+            state[0], state[1] = 1, 2
+            self.assertEqual(net.evaluate(state), 0.0)
+            net.update(state, 4.0, 0.1)
+            self.assertGreater(net.evaluate(state), 0.0)
+
+            path2 = os.path.join(tmp, "m5_again.npz")
+            net.save(path2)
+            net2 = NTupleNetwork.load(path2)
+            self.assertAlmostEqual(net2.evaluate(state), net.evaluate(state), places=5)
+
+    def test_6tuple_model_io(self):
+        pattern = PATTERNS_6[0]
+        weights = [np.zeros(16 ** len(pattern), dtype=np.float32)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "m6.npz")
+            model_io.save_model(path, weights, 6, [pattern])
+            loaded, tuple_len, patterns = model_io.load_model(path)
+            self.assertEqual(tuple_len, 6)
+            self.assertEqual(patterns, (pattern,))
+            self.assertEqual(len(loaded[0]), 16 ** 6)
+
+    def test_legacy_model_migration(self):
+        weights = [np.zeros(16 ** len(p), dtype=np.float32) for p in PATTERNS_5]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "legacy.npz")
+            np.savez_compressed(path, **{f"w{i}": w for i, w in enumerate(weights)})
+            loaded, tuple_len, patterns = model_io.load_model(path)
+            self.assertEqual(tuple_len, 5)
+            self.assertEqual(patterns, PATTERNS_5)
+            self.assertEqual(len(loaded), 12)
+
+    def test_patterns_for(self):
+        self.assertEqual(patterns_for(5), PATTERNS_5)
+        self.assertEqual(patterns_for(6), PATTERNS_6)
+        with self.assertRaises(ValueError):
+            patterns_for(7)
+
+
+@unittest.skipUnless(HAS_CORE, "core extension not built; run setup.py build_ext --inplace")
+class CoreTests(unittest.TestCase):
+    def test_patterns_match_python(self):
+        self.assertEqual(core.get_patterns(5), [list(p) for p in PATTERNS_5])
+        self.assertEqual(core.get_patterns(6), [list(p) for p in PATTERNS_6])
+
+    def test_train_and_resume_changes_weights(self):
+        core.init_powers(5)
+        weights = core.get_empty_network(5)
+        weights2, scores, _ = core.train_parallel(
+            weights, 1, 0.001, 0.05, 0.25, 2
+        )
+        self.assertEqual(len(scores), 2)
+        first = np.asarray(weights2[0])
+        self.assertFalse(np.all(first == 0.0))
+
+        weights3, scores2, _ = core.train_parallel(
+            weights2, 1, 0.001, 0.05, 0.25, 2
+        )
+        self.assertEqual(len(scores2), 2)
+        self.assertFalse(np.array_equal(np.asarray(weights3[0]), first))
+
+    def test_rejects_wrong_table_size(self):
+        core.init_powers(5)
+        with self.assertRaises(Exception):
+            core.train_parallel([[0.0] * 10 for _ in range(12)], 1, 0.001, 0.05, 0.25, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,14 +1,16 @@
-"""集中管理所有可调参数。
+"""集中管理所有可调参数与 n-tuple pattern 定义。
 
-三个入口共用：
-- train.py      : SpawnConfig + ValueConfig + TrainConfig
-- play_fill.py  : ValueConfig（加载模型用）+ 少量搜索参数
-- eval.py       : SpawnConfig + EvalConfig
+入口：
+- train_cpp.py : C++ OpenMP 训练（tuple 长度、线程、学习率等走命令行参数）
+- main.py      : Tkinter 控制台（训练 / 自动游玩 / 手动填充）
+- play_visual.py : 一键自动游玩
 
 设计原则：
 1. 每个 Config 都是 dataclass，默认值就是"能直接跑"的合理配置。
 2. 所有随机种子都收在这里，保证可复现。
 3. 不在其他文件里出现魔法数字 —— 要调参只改这里。
+4. PATTERNS_5 / PATTERNS_6 必须与 core.cpp 中的 PAT_5 / PAT_6 完全一致；
+   tests/test_smoke.py 会做逐项比对。
 """
 
 from __future__ import annotations
@@ -60,9 +62,9 @@ class SpawnConfig:
 # 每个 pattern 是一组格子索引（0..15，按行优先编号）。
 # log2(tile) 值（0..15）作为查表下标。
 #
-# 这里使用 6-tuple 组合：4 行 + 4 列 + 4 个 2x2 区域。
 # 具体哪些 pattern 最好见 Szubert & Jaśkowski (2014)，这只是个可用起点。
-DEFAULT_PATTERNS: Tuple[Tuple[int, ...], ...] = (
+# 下面两套定义必须与 core.cpp 的 PAT_5 / PAT_6 逐项一致。
+PATTERNS_5: Tuple[Tuple[int, ...], ...] = (
     # 4 行 (5-tuple)
     (0, 1, 2, 3, 4),
     (5, 6, 7, 8, 9),
@@ -79,6 +81,36 @@ DEFAULT_PATTERNS: Tuple[Tuple[int, ...], ...] = (
     (8, 9, 12, 13),
     (10, 11, 14, 15),
 )
+
+PATTERNS_6: Tuple[Tuple[int, ...], ...] = (
+    # 4 行 (6-tuple)
+    (0, 1, 2, 3, 4, 5),
+    (4, 5, 6, 7, 8, 9),
+    (8, 9, 10, 11, 12, 13),
+    (10, 11, 12, 13, 14, 15),
+    # 4 列 (6-tuple)
+    (0, 4, 8, 12, 1, 5),
+    (1, 5, 9, 13, 2, 6),
+    (2, 6, 10, 14, 3, 7),
+    (3, 7, 11, 15, 0, 4),
+    # 4 个 2x2 区域 (4-tuple)
+    (0, 1, 4, 5),
+    (2, 3, 6, 7),
+    (8, 9, 12, 13),
+    (10, 11, 14, 15),
+)
+
+DEFAULT_PATTERNS = PATTERNS_5
+
+
+def patterns_for(tuple_len: int) -> Tuple[Tuple[int, ...], ...]:
+    """返回指定 tuple 长度对应的 pattern 集合。"""
+    if tuple_len == 5:
+        return PATTERNS_5
+    if tuple_len == 6:
+        return PATTERNS_6
+    raise ValueError(f"tuple_len 必须是 5 或 6，得到 {tuple_len!r}")
+
 
 @dataclass
 class ValueConfig:
