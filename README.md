@@ -3,12 +3,12 @@
 从零开始、通过自我对弈学习 2048 的 **n-tuple Afterstate TD(0)** 智能体。
 
 - **训练**：C++17 + OpenMP，多线程自我对弈，权重常驻 C++。
-- **搜索**：C++ Expectimax，深度 1/2/3，可用于自动游玩和人类提示。
+- **搜索**：C++ Expectimax，深度 1-5，可用于自动游玩和人类提示。
 - **网络**：12 个 n-tuple 查表（8 个 5/6-tuple + 4 个 2x2 4-tuple）。
 - **界面**：Tkinter 控制台 + Pygame 棋盘。
 - **工程**：Hogwild 共享权重训练、异步 checkpoint、原子替换写盘。
 
-当前版本：`v1.0.2.5`
+当前版本：`v1.0.2.6`
 
 ---
 
@@ -177,6 +177,7 @@ python main.py
 python main.py                 # Tkinter 控制台：自动游玩 / 人类游玩 / 手动填充 / 训练
 python play_visual.py          # 直接观看 AI，默认 models/latest.npz，深度 2
 python play_visual.py models/model_5tuple_final.npz 3
+python play_visual.py models/model_6tuple_final.npz 5
 ```
 
 `play_visual.py` 的模型选择规则：
@@ -197,7 +198,8 @@ python play_visual.py models/model_5tuple_final.npz 3
 
 - `1`：最快，只看一步；
 - `2`：默认，预判一层新方块；
-- `3`：更强但明显更慢，适合单步提示，不建议高速自动游玩。
+- `3`：更强，速度仍然很快；
+- `4` / `5`：启用置换表的深层搜索，适合追求更强棋力；`5` 明显更慢。
 
 ---
 
@@ -230,6 +232,10 @@ target = reward + max_a V(afterstate(next))
 ### Expectimax
 
 游玩时在 C++ 中枚举空位，并按 90% 出 `2`、10% 出 `4` 求期望值。深度 2 表示“走一步 + 一层新方块预判”。C++ 搜索期间会释放 GIL，避免卡住界面。
+
+### 置换表
+
+C++ 搜索在 `depth >= 4` 时启用精确置换表，以 `(棋盘, 剩余深度, 节点类型)` 为键缓存 chance / max 节点的值。同一局面通过不同移动顺序到达时可以复用结果，深层搜索的重复计算明显减少。
 
 ### Hogwild
 
@@ -271,6 +277,8 @@ target = reward + max_a V(afterstate(next))
 
 - 深度 1 的 C++ 搜索比 Python 实现快约三个数量级；
 - 深度 2/3 从“明显卡界面”降到可交互水平；
+- 深度 4/5 启用置换表。开局 14 空位、5-tuple 权重下，深度 4 约 0.1 ms，深度 5 约 0.7 ms；
+  深度 6 从约 22.7 ms 降到约 1.2 ms（本机实测）；
 - 没有编译扩展时会自动回退到 Python 实现。
 
 ### 训练建议
@@ -314,7 +322,7 @@ python -m unittest discover -s tests -v
 - 原子替换和临时文件清理；
 - 异步 checkpoint；
 - C++ / Python pattern 一致性；
-- C++ / Python 移动与搜索一致性；
+- C++ / Python 移动与深度 1-5 搜索一致性；
 - `Trainer` 接续训练、Hogwild、单线程一致性。
 
 如果没有编译 `core` 扩展，依赖 C++ 的测试会自动跳过；先运行：
@@ -365,9 +373,9 @@ sudo apt install python3-tk
 python train_cpp.py --tuple 5 --threads 4 --episodes 200000
 ```
 
-### 深度 3 太慢
+### 深度 4/5 太慢
 
-深度 3 目前没有剪枝和置换表。自动游玩建议深度 1/2；需要更强提示时再手动切到 3。
+深度 4/5 已启用置换表，但更深的搜索仍会快速增长。自动游玩建议深度 2/3；需要更强提示时再手动切到 4/5。
 
 ### Numba 安装失败
 
@@ -383,7 +391,7 @@ pip install numpy pybind11 setuptools pygame
 
 ## 已知限制
 
-- 深度 3 的 Expectimax 没有剪枝 / 置换表，单步思考可能很慢。
+- 置换表只缓存精确节点，不替代剪枝；深度 6 以上仍会快速增长。
 - 6-tuple 每张表 `16^6 = 16,777,216` 个 `float32`，内存占用明显高于 5-tuple。
 - 合成出 65536 及以上方块时，查表会把 `log2 > 15` 按 15 处理；计分仍然正确。
 - 训练是 CPU 自我对弈，不依赖 GPU。
@@ -395,6 +403,7 @@ pip install numpy pybind11 setuptools pygame
 
 | 版本 | 内容 |
 |---|---|
+| `v1.0.2.6` | C++ Expectimax 置换表；开放深度 4/5 |
 | `v1.0.2.5` | checkpoint 原子写入；README 重写 |
 | `v1.0.2.4` | checkpoint 异步保存，训练不再被 `savez_compressed` 阻塞 |
 | `v1.0.2.3` | Expectimax 搜索迁移到 C++；6-tuple Hogwild 训练；修复滑动合并语义 |

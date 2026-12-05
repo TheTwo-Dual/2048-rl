@@ -27,8 +27,9 @@ def get_best_move(board: Board, net: NTupleNetwork, depth: int = 2) -> tuple[str
     """计算当前棋盘的最佳移动方向。
     
     depth:
-      1 = 只看一步（当前逻辑）
+      1 = 只看一步
       2 = 预判一步，考虑新方块出现的概率（Expectimax）
+      3+ = 更深搜索；C++ 实现在 depth >= 4 时启用置换表
     """
     best_dir = None
     best_val = -float("inf")

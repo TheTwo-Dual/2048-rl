@@ -272,11 +272,18 @@ class MainApp:
         cb = ttk.Combobox(tab, width=40, state="readonly")
         cb.pack()
 
-        tk.Label(tab, text="思考深度 (1=极快, 2=聪明, 3=很慢):").pack(pady=10)
+        tk.Label(tab, text="思考深度 (1=极快, 2=默认, 3=更强, 4/5=更深):").pack(pady=10)
         depth_var = tk.IntVar(value=2)
-        ttk.Radiobutton(tab, text="1", variable=depth_var, value=1).pack()
-        ttk.Radiobutton(tab, text="2", variable=depth_var, value=2).pack()
-        ttk.Radiobutton(tab, text="3", variable=depth_var, value=3).pack()
+        for depth, label in (
+            (1, "1 极快"),
+            (2, "2 默认"),
+            (3, "3 更强"),
+            (4, "4 深层（置换表）"),
+            (5, "5 最慢（置换表）"),
+        ):
+            ttk.Radiobutton(
+                tab, text=label, variable=depth_var, value=depth
+            ).pack()
 
         if mode == "human":
             tk.Label(

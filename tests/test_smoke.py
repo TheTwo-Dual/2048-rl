@@ -238,7 +238,7 @@ class CoreTests(unittest.TestCase):
             [4, 8, 0, 0],
         ])
         searcher = Searcher(net)
-        for depth in (1, 2, 3):
+        for depth in (1, 2, 3, 4, 5):
             py_dir, py_val = get_best_move(board, net, depth=depth)
             cpp_dir, cpp_val = searcher.best_move(board, depth=depth)
             self.assertEqual(cpp_dir, py_dir)

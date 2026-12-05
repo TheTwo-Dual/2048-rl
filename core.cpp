@@ -13,7 +13,9 @@
 #include <tuple>
 #include <utility>
 #include <cstring>
+#include <cstdint>
 #include <limits>
+#include <unordered_map>
 #include <omp.h>
 
 namespace py = pybind11;
@@ -667,6 +669,51 @@ public:
 };
 
 // ==========================================
+// 搜索置换表：精确缓存 (棋盘, 剩余深度, 节点类型)
+// ==========================================
+struct SearchStateKey {
+    uint64_t a = 0;
+    uint64_t b = 0;
+
+    bool operator==(const SearchStateKey& other) const {
+        return a == other.a && b == other.b;
+    }
+};
+
+struct SearchNodeKey {
+    SearchStateKey state;
+    int depth = 0;
+    int type = 0;  // 0 = chance, 1 = max
+
+    bool operator==(const SearchNodeKey& other) const {
+        return depth == other.depth && type == other.type && state == other.state;
+    }
+};
+
+struct SearchNodeKeyHash {
+    size_t operator()(const SearchNodeKey& key) const noexcept {
+        uint64_t h = key.state.a;
+        h ^= key.state.b + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(key.depth)) * 0x9e3779b97f4a7c15ULL;
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(key.type)) * 0xbf58476d1ce4e5b9ULL;
+        return static_cast<size_t>(h);
+    }
+};
+
+inline SearchStateKey make_search_state_key(const int* grid) {
+    SearchStateKey key;
+    for (int i = 0; i < 8; ++i) {
+        key.a |= static_cast<uint64_t>(static_cast<uint8_t>(grid[i])) << (i * 8);
+    }
+    for (int i = 8; i < 16; ++i) {
+        key.b |= static_cast<uint64_t>(static_cast<uint8_t>(grid[i])) << ((i - 8) * 8);
+    }
+    return key;
+}
+
+using SearchTable = std::unordered_map<SearchNodeKey, float, SearchNodeKeyHash>;
+
+// ==========================================
 // 搜索器：在 C++ 内做 Expectimax，供提示和自动游玩使用
 // ==========================================
 class Searcher {
@@ -700,6 +747,13 @@ public:
 
         const int* g = grid.data();
         py::gil_scoped_release release;
+        SearchTable table;
+        SearchTable* tt = nullptr;
+        if (depth >= 4) {
+            table.reserve(4096);
+            tt = &table;
+        }
+
         float best_val = -std::numeric_limits<float>::infinity();
         int best_dir = -1;
         int after[16];
@@ -709,7 +763,7 @@ public:
             if (!move_grid(g, d, after, reward)) {
                 continue;
             }
-            float val = expectimax_value(after, depth - 1);
+            float val = expectimax_value(after, depth - 1, tt);
             if (val > best_val) {
                 best_val = val;
                 best_dir = d;
@@ -719,7 +773,7 @@ public:
     }
 
 private:
-    float expectimax_value(const int* grid, int depth) const {
+    float expectimax_value(const int* grid, int depth, SearchTable* tt) const {
         int empty_idx[16];
         int n_empty = 0;
         for (int i = 0; i < 16; ++i) {
@@ -731,21 +785,43 @@ private:
             return impl.net.evaluate(grid);
         }
 
+        SearchNodeKey key;
+        if (tt != nullptr) {
+            key = {make_search_state_key(grid), depth, 0};
+            auto it = tt->find(key);
+            if (it != tt->end()) {
+                return it->second;
+            }
+        }
+
         int next[16];
         float total = 0.0f;
         for (int k = 0; k < n_empty; ++k) {
             std::memcpy(next, grid, sizeof(next));
             next[empty_idx[k]] = 1;  // spawn 2
-            total += 0.9f * max_node_value(next, depth - 1);
+            total += 0.9f * max_node_value(next, depth - 1, tt);
             next[empty_idx[k]] = 2;  // spawn 4
-            total += 0.1f * max_node_value(next, depth - 1);
+            total += 0.1f * max_node_value(next, depth - 1, tt);
         }
-        return total / static_cast<float>(n_empty);
+        float result = total / static_cast<float>(n_empty);
+        if (tt != nullptr) {
+            tt->emplace(key, result);
+        }
+        return result;
     }
 
-    float max_node_value(const int* grid, int depth) const {
+    float max_node_value(const int* grid, int depth, SearchTable* tt) const {
         if (depth <= 0) {
             return impl.net.evaluate(grid);
+        }
+
+        SearchNodeKey key;
+        if (tt != nullptr) {
+            key = {make_search_state_key(grid), depth, 1};
+            auto it = tt->find(key);
+            if (it != tt->end()) {
+                return it->second;
+            }
         }
 
         float best = -std::numeric_limits<float>::infinity();
@@ -755,13 +831,16 @@ private:
             if (!move_grid(grid, d, after, reward)) {
                 continue;
             }
-            float val = expectimax_value(after, depth - 1);
+            float val = expectimax_value(after, depth - 1, tt);
             if (val > best) {
                 best = val;
             }
         }
         if (best == -std::numeric_limits<float>::infinity()) {
-            return impl.net.evaluate(grid);
+            best = impl.net.evaluate(grid);
+        }
+        if (tt != nullptr) {
+            tt->emplace(key, best);
         }
         return best;
     }

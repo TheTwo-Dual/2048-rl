@@ -1,7 +1,7 @@
 """一键自动游玩入口（供 观看AI.bat 使用）。
 
 用法：
-    python play_visual.py [模型路径] [思考深度]
+    python play_visual.py [模型路径] [思考深度 1-5]
 默认加载 models/latest.npz；若不存在则加载 models 下最新的 .npz。
 """
 
@@ -22,8 +22,8 @@ def main() -> None:
         return
 
     depth = int(sys.argv[2]) if len(sys.argv) > 2 else 2
-    if depth not in (1, 2, 3):
-        print("思考深度只能是 1、2 或 3。")
+    if depth not in (1, 2, 3, 4, 5):
+        print("思考深度只能是 1、2、3、4 或 5。")
         return
 
     root = tk.Tk()
