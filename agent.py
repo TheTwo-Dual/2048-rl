@@ -3,6 +3,26 @@
 from engine import Board, DIRECTIONS
 from value import NTupleNetwork
 
+try:
+    import core
+except ImportError:  # pragma: no cover - 取决于是否编译了扩展
+    core = None
+
+
+class Searcher:
+    """C++ Expectimax 搜索器；不可用时抛 RuntimeError，调用方可回退到 Python。"""
+
+    def __init__(self, net: NTupleNetwork):
+        if core is None or not hasattr(core, "Searcher"):
+            raise RuntimeError("core.Searcher 不可用，请重新编译扩展")
+        self._impl = core.Searcher(net.tuple_len)
+        self._impl.set_weights_np(net.weights)
+
+    def best_move(self, board: Board, depth: int = 2) -> tuple[str | None, float]:
+        direction, value = self._impl.best_move(board.to_flat_log2(), depth)
+        return (None if direction < 0 else DIRECTIONS[direction], value)
+
+
 def get_best_move(board: Board, net: NTupleNetwork, depth: int = 2) -> tuple[str | None, float]:
     """计算当前棋盘的最佳移动方向。
     

@@ -13,6 +13,7 @@
 #include <tuple>
 #include <utility>
 #include <cstring>
+#include <limits>
 #include <omp.h>
 
 namespace py = pybind11;
@@ -99,17 +100,22 @@ int tuple_len_from_table_size(size_t size) {
 // 棋盘操作
 // ==========================================
 void slide_left(const int* row, int* out, int& reward) {
+    int compact[4];
+    int n = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (row[i] != 0) compact[n++] = row[i];
+    }
+
     int out_idx = 0;
     int i = 0;
-    while (i < 4) {
-        if (row[i] == 0) { ++i; continue; }
-        if (i + 1 < 4 && row[i] == row[i + 1]) {
-            int merged = row[i] + 1;
+    while (i < n) {
+        if (i + 1 < n && compact[i] == compact[i + 1]) {
+            int merged = compact[i] + 1;
             reward += (1 << merged);
             out[out_idx++] = merged;
             i += 2;
         } else {
-            out[out_idx++] = row[i];
+            out[out_idx++] = compact[i];
             ++i;
         }
     }
@@ -157,6 +163,19 @@ bool is_game_over(const int* grid) {
         }
     }
     return true;
+}
+
+std::tuple<std::vector<int>, int, bool> move_grid_py(std::vector<int> grid, int dir) {
+    if (grid.size() != 16) {
+        throw std::invalid_argument("grid must have 16 log2 values");
+    }
+    if (dir < 0 || dir > 3) {
+        throw std::invalid_argument("direction must be 0..3");
+    }
+    int after[16];
+    int reward = 0;
+    bool changed = move_grid(grid.data(), dir, after, reward);
+    return {std::vector<int>(after, after + 16), reward, changed};
 }
 
 // ==========================================
@@ -516,8 +535,110 @@ public:
     }
 };
 
+// ==========================================
+// 搜索器：在 C++ 内做 Expectimax，供提示和自动游玩使用
+// ==========================================
+class Searcher {
+public:
+    Trainer impl;
+
+    explicit Searcher(int tuple_len) : impl(tuple_len) {}
+
+    void set_weights_np(py::list arrays) {
+        impl.set_weights_np(arrays);
+    }
+
+    py::list get_weights_np() const {
+        return impl.get_weights_np();
+    }
+
+    int tuple_len() const {
+        return impl.tuple_len();
+    }
+
+    std::pair<int, float> best_move(
+        py::array_t<int, py::array::c_style | py::array::forcecast> grid,
+        int depth) const
+    {
+        if (depth < 1) {
+            throw std::invalid_argument("depth must be >= 1");
+        }
+        if (grid.ndim() != 1 || grid.size() != 16) {
+            throw std::invalid_argument("grid must have 16 log2 values");
+        }
+
+        const int* g = grid.data();
+        py::gil_scoped_release release;
+        float best_val = -std::numeric_limits<float>::infinity();
+        int best_dir = -1;
+        int after[16];
+        int reward;
+
+        for (int d = 0; d < 4; ++d) {
+            if (!move_grid(g, d, after, reward)) {
+                continue;
+            }
+            float val = expectimax_value(after, depth - 1);
+            if (val > best_val) {
+                best_val = val;
+                best_dir = d;
+            }
+        }
+        return {best_dir, best_val};
+    }
+
+private:
+    float expectimax_value(const int* grid, int depth) const {
+        int empty_idx[16];
+        int n_empty = 0;
+        for (int i = 0; i < 16; ++i) {
+            if (grid[i] == 0) {
+                empty_idx[n_empty++] = i;
+            }
+        }
+        if (n_empty == 0 || depth <= 0) {
+            return impl.net.evaluate(grid);
+        }
+
+        int next[16];
+        float total = 0.0f;
+        for (int k = 0; k < n_empty; ++k) {
+            std::memcpy(next, grid, sizeof(next));
+            next[empty_idx[k]] = 1;  // spawn 2
+            total += 0.9f * max_node_value(next, depth - 1);
+            next[empty_idx[k]] = 2;  // spawn 4
+            total += 0.1f * max_node_value(next, depth - 1);
+        }
+        return total / static_cast<float>(n_empty);
+    }
+
+    float max_node_value(const int* grid, int depth) const {
+        if (depth <= 0) {
+            return impl.net.evaluate(grid);
+        }
+
+        float best = -std::numeric_limits<float>::infinity();
+        int after[16];
+        int reward;
+        for (int d = 0; d < 4; ++d) {
+            if (!move_grid(grid, d, after, reward)) {
+                continue;
+            }
+            float val = expectimax_value(after, depth - 1);
+            if (val > best) {
+                best = val;
+            }
+        }
+        if (best == -std::numeric_limits<float>::infinity()) {
+            return impl.net.evaluate(grid);
+        }
+        return best;
+    }
+};
+
 PYBIND11_MODULE(core, m) {
     m.def("train_parallel", &train_parallel, py::call_guard<py::gil_scoped_release>(), "Parallel train");
+    m.def("move", &move_grid_py, py::arg("grid"), py::arg("direction"), "Apply one move");
     m.def("get_empty_network", &get_empty_network, "Get empty network");
     m.def("init_powers", &init_powers, "Init powers and sizes");
     m.def("get_patterns", &get_patterns, "Get patterns for a tuple length");
@@ -539,4 +660,15 @@ PYBIND11_MODULE(core, m) {
         .def("get_weights_np", &Trainer::get_weights_np)
         .def("table_sizes", &Trainer::table_sizes)
         .def("tuple_len", &Trainer::tuple_len);
+
+    py::class_<Searcher>(m, "Searcher")
+        .def(py::init<int>(), py::arg("tuple_len"))
+        .def("set_weights_np", &Searcher::set_weights_np, py::arg("arrays"))
+        .def("get_weights_np", &Searcher::get_weights_np)
+        .def("tuple_len", &Searcher::tuple_len)
+        .def(
+            "best_move", &Searcher::best_move,
+            py::arg("grid"), py::arg("depth") = 2,
+            "Return (direction, value); direction is -1 when no move is legal"
+        );
 }

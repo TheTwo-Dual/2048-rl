@@ -22,7 +22,7 @@ if not hasattr(core, "Trainer"):
     )
 
 import model_io
-from agent import get_best_move
+from agent import Searcher, get_best_move
 from config import patterns_for
 from engine import Board
 from spawn import RandomSpawn, apply_spawn
@@ -53,6 +53,13 @@ def run_game(mode, model_path, depth, show_op, root_window=None):
         return
 
     net = NTupleNetwork.load(model_path)
+    searcher = Searcher(net) if hasattr(core, "Searcher") else None
+
+    def choose_move(board):
+        if searcher is not None:
+            return searcher.best_move(board, depth)
+        return get_best_move(board, net, depth)
+
     pygame.init()
     screen = pygame.display.set_mode((400, 500))
     title = {"auto": "自动游玩", "fill": "手动填充", "human": "人类游玩"}.get(mode, mode)
@@ -91,7 +98,7 @@ def run_game(mode, model_path, depth, show_op, root_window=None):
     def update_hint():
         nonlocal hint_dir
         if hint_enabled and not board.is_game_over():
-            hint_dir, _ = get_best_move(board, net, depth=depth)
+            hint_dir, _ = choose_move(board)
         else:
             hint_dir = None
 
@@ -141,7 +148,7 @@ def run_game(mode, model_path, depth, show_op, root_window=None):
                             board = board.with_tile(r, c, val)
                             need_player_input = False
 
-                            best_dir, _ = get_best_move(board, net, depth=depth)
+                            best_dir, _ = choose_move(board)
                             if best_dir is not None:
                                 last_op = best_dir
                                 board, _, _ = board.move(best_dir)
@@ -149,7 +156,7 @@ def run_game(mode, model_path, depth, show_op, root_window=None):
                             need_player_input = True
 
         if mode == "auto" and auto_play and not board.is_game_over():
-            best_dir, _ = get_best_move(board, net, depth=depth)
+            best_dir, _ = choose_move(board)
             if best_dir:
                 last_op = best_dir
                 afterstate, _, _ = board.move(best_dir)

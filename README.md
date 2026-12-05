@@ -20,7 +20,7 @@
 | `engine.py` | 纯 Python 棋盘引擎（不可变 Board、滑动合并、计分） |
 | `spawn.py` | 新方块生成策略（随机 / 指定 / 脚本回放） |
 | `value.py` | Python 侧 n-tuple 网络（Numba 可选，缺失时自动退化） |
-| `agent.py` | Expectimax 搜索 |
+| `agent.py` | Expectimax 搜索（优先 C++，Python 回退） |
 | `config.py` | 参数、5-tuple / 6-tuple pattern 定义 |
 | `model_io.py` | 统一的模型读写格式（`.npz`，不依赖 pickle） |
 | `tests/` | 冒烟测试（引擎、模型格式、C++ 一致性） |
@@ -86,7 +86,11 @@ GUI 训练：运行 `python main.py`，在“模型训练”页选择结构、�
 
 - 训练时权重常驻 C++（`core.Trainer`），每轮不再在 Python list 与 C++ 表之间来回转换；
   5-tuple、4 线程、`--batch 50` 实测约有 5 倍加速。
+- 游玩和 AI 提示优先使用 C++ `core.Searcher` 做 Expectimax；深度 2/3 不再明显卡界面，
+  没有编译扩展时自动回退到 Python 实现。
 - `--batch` 越大，每轮复制/平均权重的固定开销摊得越薄；6-tuple 建议 `--batch >= 25`。
+- C++ 训练已修正“先滑动再合并”的语义，和 Python 引擎一致；旧模型仍可继续使用，
+  但建议重新训练以消除旧轨迹的影响。
 
 ---
 

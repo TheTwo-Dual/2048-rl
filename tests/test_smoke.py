@@ -11,7 +11,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agent import get_best_move  # noqa: E402
+from agent import Searcher, get_best_move  # noqa: E402
 from config import PATTERNS_5, PATTERNS_6, patterns_for  # noqa: E402
 from engine import DIRECTIONS, Board, _slide_left  # noqa: E402
 import model_io  # noqa: E402
@@ -32,6 +32,9 @@ class EngineTests(unittest.TestCase):
             ((2, 2, 0, 0), ((4, 0, 0, 0), 4)),
             ((2, 2, 2, 2), ((4, 4, 0, 0), 8)),
             ((2, 0, 2, 4), ((4, 4, 0, 0), 4)),
+            ((2, 0, 2, 0), ((4, 0, 0, 0), 4)),
+            ((2, 0, 0, 2), ((4, 0, 0, 0), 4)),
+            ((2, 2, 2, 0), ((4, 2, 0, 0), 4)),
             ((4, 4, 8, 8), ((8, 16, 0, 0), 24)),
             ((0, 0, 0, 0), ((0, 0, 0, 0), 0)),
         ]
@@ -169,6 +172,55 @@ class CoreTests(unittest.TestCase):
         scores2, _ = trainer2.train(1, 0.001, 0.05, 0.25, 2)
         self.assertEqual(len(scores2), 2)
         self.assertFalse(np.array_equal(trainer2.get_weights_np()[0], before))
+
+    def test_move_matches_python(self):
+        rng = np.random.default_rng(0)
+        for _ in range(100):
+            grid = [
+                [
+                    0 if rng.random() < 0.4 else 2 ** int(rng.integers(1, 11))
+                    for _ in range(4)
+                ]
+                for _ in range(4)
+            ]
+            board = Board(grid)
+            flat = board.to_flat_log2()
+            for i, direction in enumerate(DIRECTIONS):
+                expected, expected_reward, expected_changed = board.move(direction)
+                after, reward, changed = core.move(flat, i)
+                self.assertEqual(changed, expected_changed)
+                self.assertEqual(reward, expected_reward)
+                self.assertEqual(tuple(after), expected.to_flat_log2())
+
+    def test_searcher_matches_python(self):
+        net = NTupleNetwork.for_tuple_len(5)
+        rng = np.random.default_rng(0)
+        for i, weights in enumerate(net.weights):
+            net.weights[i] = rng.normal(0, 0.01, size=weights.shape).astype(np.float32)
+
+        board = Board([
+            [2, 4, 8, 16],
+            [4, 8, 16, 32],
+            [2, 4, 8, 16],
+            [4, 8, 0, 0],
+        ])
+        searcher = Searcher(net)
+        for depth in (1, 2, 3):
+            py_dir, py_val = get_best_move(board, net, depth=depth)
+            cpp_dir, cpp_val = searcher.best_move(board, depth=depth)
+            self.assertEqual(cpp_dir, py_dir)
+            self.assertAlmostEqual(cpp_val, py_val, places=5)
+
+    def test_searcher_no_moves(self):
+        net = NTupleNetwork.for_tuple_len(5)
+        searcher = Searcher(net)
+        board = Board([
+            [2, 4, 2, 4],
+            [4, 2, 4, 2],
+            [2, 4, 2, 4],
+            [4, 2, 4, 2],
+        ])
+        self.assertEqual(searcher.best_move(board, 2), (None, -float("inf")))
 
 
 if __name__ == "__main__":
