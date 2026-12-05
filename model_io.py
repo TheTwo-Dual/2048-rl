@@ -78,7 +78,10 @@ def save_model(
     tuple_len: int,
     patterns: Optional[Sequence[Sequence[int]]] = None,
 ) -> str:
-    """保存模型，返回实际写入的路径。"""
+    """保存模型，返回实际写入的路径。
+
+    先写同目录临时文件，再用 os.replace 原子替换目标文件，避免中断留下半个 npz。
+    """
     if patterns is None:
         patterns = patterns_for(tuple_len)
     if tuple_len not in (5, 6):
@@ -112,7 +115,14 @@ def save_model(
     }
     for i, weight in enumerate(weights):
         data[f"w{i}"] = weight
-    np.savez_compressed(path, **data)
+
+    tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}.npz"
+    try:
+        np.savez_compressed(tmp_path, **data)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
     return path
 
 

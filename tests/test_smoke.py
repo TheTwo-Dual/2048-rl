@@ -120,6 +120,22 @@ class ModelFormatTests(unittest.TestCase):
             self.assertEqual(patterns, PATTERNS_5)
             self.assertEqual(len(loaded), 12)
 
+    def test_save_model_is_atomic(self):
+        weights = [np.zeros(16 ** len(p), dtype=np.float32) for p in PATTERNS_5]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "model.npz")
+            model_io.save_model(path, weights, 5)
+
+            weights[0][0] = 2.0
+            model_io.save_model(path, weights, 5)
+
+            loaded, tuple_len, _ = model_io.load_model(path)
+            self.assertEqual(tuple_len, 5)
+            self.assertEqual(loaded[0][0], 2.0)
+            self.assertEqual(
+                [name for name in os.listdir(tmp) if ".tmp-" in name], []
+            )
+
     def test_async_checkpointer(self):
         weights = [np.zeros(16 ** len(p), dtype=np.float32) for p in PATTERNS_5]
         weights[0][0] = 1.5
