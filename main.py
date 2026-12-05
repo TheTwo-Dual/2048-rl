@@ -55,12 +55,15 @@ def run_game(mode, model_path, depth, show_op, root_window=None):
     net = NTupleNetwork.load(model_path)
     pygame.init()
     screen = pygame.display.set_mode((400, 500))
-    pygame.display.set_caption(f"2048 AI - {'自动游玩' if mode == 'auto' else '手动填充'}")
+    title = {"auto": "自动游玩", "fill": "手动填充", "human": "人类游玩"}.get(mode, mode)
+    pygame.display.set_caption(f"2048 AI - {title}")
 
     font_score = pygame.font.Font(None, 24)
     font_tile = pygame.font.Font(None, 36)
     font_small = pygame.font.Font(None, 24)
+    font_tip = pygame.font.Font(None, 20)
     font_arrow = pygame.font.Font(None, 40)
+    op_map = {"up": "↑", "down": "↓", "left": "←", "right": "→"}
 
     clock = pygame.time.Clock()
     spawner = RandomSpawn(p4_range=(0.05, 0.25), seed=None)
@@ -82,6 +85,18 @@ def run_game(mode, model_path, depth, show_op, root_window=None):
     step_delay = 50
     need_player_input = (mode == "fill")
     last_op = ""
+    hint_enabled = (mode == "human" and show_op)
+    hint_dir = None
+
+    def update_hint():
+        nonlocal hint_dir
+        if hint_enabled and not board.is_game_over():
+            hint_dir, _ = get_best_move(board, net, depth=depth)
+        else:
+            hint_dir = None
+
+    if mode == "human" and hint_enabled:
+        update_hint()
 
     while running:
         for event in pygame.event.get():
@@ -90,13 +105,32 @@ def run_game(mode, model_path, depth, show_op, root_window=None):
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
                     running = False
-                elif event.key == pygame.K_SPACE and mode == "auto":
-                    auto_play = not auto_play
                 elif event.key == pygame.K_r:
                     board = new_board()
                     auto_play = (mode == "auto")
                     need_player_input = (mode == "fill")
                     last_op = ""
+                    if mode == "human":
+                        update_hint()
+                elif event.key == pygame.K_SPACE and mode == "auto":
+                    auto_play = not auto_play
+                elif mode == "human":
+                    if event.key == pygame.K_h:
+                        hint_enabled = not hint_enabled
+                        update_hint()
+                    else:
+                        direction = {
+                            pygame.K_UP: "up", pygame.K_w: "up",
+                            pygame.K_DOWN: "down", pygame.K_s: "down",
+                            pygame.K_LEFT: "left", pygame.K_a: "left",
+                            pygame.K_RIGHT: "right", pygame.K_d: "right",
+                        }.get(event.key)
+                        if direction and not board.is_game_over():
+                            afterstate, _, changed = board.move(direction)
+                            if changed:
+                                last_op = direction
+                                board = apply_spawn(afterstate, spawner)
+                                update_hint()
             elif event.type == pygame.MOUSEBUTTONDOWN and mode == "fill":
                 if need_player_input and not board.is_game_over():
                     x, y = event.pos
@@ -128,9 +162,12 @@ def run_game(mode, model_path, depth, show_op, root_window=None):
         screen.blit(score_text, (20, 10))
 
         if show_op and last_op:
-            op_map = {"up": "↑", "down": "↓", "left": "←", "right": "→"}
             op_text = font_arrow.render(op_map.get(last_op, ""), True, FONT_COLOR_DARK)
             screen.blit(op_text, (350, 10))
+
+        if mode == "human" and hint_enabled:
+            hint_text = f"HINT: {op_map[hint_dir]}" if hint_dir else "HINT: NONE"
+            screen.blit(font_small.render(hint_text, True, (30, 120, 60)), (245, 10))
 
         if mode == "auto" and not auto_play:
             screen.blit(font_small.render("PAUSED (Space)", True, FONT_COLOR_DARK), (250, 12))
@@ -156,6 +193,14 @@ def run_game(mode, model_path, depth, show_op, root_window=None):
                 font_small.render("Left-Click: 2 | Right-Click: 4", True, FONT_COLOR_LIGHT),
                 (70, 465),
             )
+        elif mode == "human":
+            screen.blit(
+                font_tip.render(
+                    "Arrows/WASD: Move  |  H: Hint  |  R: Restart",
+                    True, FONT_COLOR_LIGHT,
+                ),
+                (15, 468),
+            )
 
         pygame.display.flip()
         if mode == "auto" and auto_play:
@@ -179,14 +224,17 @@ class MainApp:
         self.notebook.pack(expand=True, fill="both", padx=10, pady=10)
 
         self.tab_auto = ttk.Frame(self.notebook)
+        self.tab_human = ttk.Frame(self.notebook)
         self.tab_fill = ttk.Frame(self.notebook)
         self.tab_train = ttk.Frame(self.notebook)
 
         self.notebook.add(self.tab_auto, text="自动游玩")
+        self.notebook.add(self.tab_human, text="人类游玩")
         self.notebook.add(self.tab_fill, text="手动填充")
         self.notebook.add(self.tab_train, text="模型训练")
 
         self.setup_auto_tab()
+        self.setup_human_tab()
         self.setup_fill_tab()
         self.setup_train_tab()
         self.refresh_models()
@@ -201,7 +249,10 @@ class MainApp:
             os.makedirs("models")
         files = model_io.list_models("models")
 
-        for combo in [self.auto_model_cb, self.fill_model_cb, self.train_model_cb]:
+        for combo in [
+            self.auto_model_cb, self.human_model_cb,
+            self.fill_model_cb, self.train_model_cb,
+        ]:
             current = combo.get()
             combo["values"] = files if files else ["没有找到模型"]
             if current in files:
@@ -220,8 +271,18 @@ class MainApp:
         ttk.Radiobutton(tab, text="2", variable=depth_var, value=2).pack()
         ttk.Radiobutton(tab, text="3", variable=depth_var, value=3).pack()
 
+        if mode == "human":
+            tk.Label(
+                tab, text="方向键 / WASD 移动，H 开关提示，R 重开",
+                fg="gray",
+            ).pack(pady=5)
+
         show_op_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(tab, text="显示 AI 最新操作", variable=show_op_var).pack(pady=10)
+        tk.Checkbutton(
+            tab,
+            text="显示 AI 提示" if mode == "human" else "显示 AI 最新操作",
+            variable=show_op_var,
+        ).pack(pady=10)
 
         btn = tk.Button(
             tab, text="启动", width=20, bg="#e0f7fa",
@@ -234,6 +295,9 @@ class MainApp:
 
     def setup_auto_tab(self):
         self.auto_model_cb = self.setup_game_tab(self.tab_auto, "auto")
+
+    def setup_human_tab(self):
+        self.human_model_cb = self.setup_game_tab(self.tab_human, "human")
 
     def setup_fill_tab(self):
         self.fill_model_cb = self.setup_game_tab(self.tab_fill, "fill")

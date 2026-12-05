@@ -93,7 +93,7 @@ GUI 训练：运行 `python main.py`，在“模型训练”页选择结构、�
 ## 🎮 游玩
 
 ```bash
-python main.py                     # 控制台：自动游玩 / 手动填充 / 训练
+python main.py                     # 控制台：自动游玩 / 人类游玩 / 手动填充 / 训练
 python play_visual.py              # 直接观看 AI（默认 latest.npz）
 python play_visual.py models/model_5tuple_final.npz 2
 ```
@@ -106,6 +106,7 @@ Windows 下也可以双击：
 操作：
 
 - 自动游玩：`Space` 暂停/继续，`R` 重开，`Esc` 退出
+- 人类游玩：方向键或 `WASD` 移动，`H` 开关 AI 提示，`R` 重开，`Esc` 退出
 - 手动填充：左键放 `2`，右键放 `4`，AI 自动走一步；`R` 重开
 
 ---

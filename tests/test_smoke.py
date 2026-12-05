@@ -11,8 +11,9 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from agent import get_best_move  # noqa: E402
 from config import PATTERNS_5, PATTERNS_6, patterns_for  # noqa: E402
-from engine import Board, _slide_left  # noqa: E402
+from engine import DIRECTIONS, Board, _slide_left  # noqa: E402
 import model_io  # noqa: E402
 from value import NTupleNetwork  # noqa: E402
 
@@ -54,6 +55,21 @@ class EngineTests(unittest.TestCase):
         right, _, changed = board.move("right")
         self.assertTrue(changed)
         self.assertEqual(right.grid[0][3], 2)
+
+
+class AgentTests(unittest.TestCase):
+    def test_best_move_is_legal(self):
+        net = NTupleNetwork.for_tuple_len(5)
+        board = Board([
+            [2, 4, 8, 16],
+            [4, 8, 16, 32],
+            [2, 4, 8, 16],
+            [4, 8, 16, 0],
+        ])
+        legal = [d for d in DIRECTIONS if board.move(d)[2]]
+        best, value = get_best_move(board, net, depth=1)
+        self.assertIn(best, legal)
+        self.assertIsInstance(value, float)
 
 
 class ModelFormatTests(unittest.TestCase):
