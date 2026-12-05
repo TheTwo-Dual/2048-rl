@@ -348,6 +348,10 @@ class MainApp:
         tk.Label(
             r4, text="后台多线程运算已默认开启，可在下方实时查看日志。", fg="gray"
         ).pack(side=tk.LEFT)
+        self.hogwild_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            r4, text="Hogwild 共享权重（省内存）", variable=self.hogwild_var
+        ).pack(side=tk.LEFT, padx=(20, 0))
 
         self.train_stats_var = tk.StringVar(
             value="当前局数: 0 | 均数: 0 | 最大方块众数: 0"
@@ -424,12 +428,12 @@ class MainApp:
 
         self.train_thread = threading.Thread(
             target=self.run_training,
-            args=(is_new, tuple_type, cores, total_eps, batch_size),
+            args=(is_new, tuple_type, cores, total_eps, batch_size, self.hogwild_var.get()),
             daemon=True,
         )
         self.train_thread.start()
 
-    def run_training(self, is_new, tuple_type, cores, total_eps, batch_size):
+    def run_training(self, is_new, tuple_type, cores, total_eps, batch_size, hogwild):
         try:
             alpha = 0.001
 
@@ -465,9 +469,11 @@ class MainApp:
             recent_scores = []
             recent_max_tiles = []
             per_thread = max(1, batch_size // cores)
+            train_fn = trainer.train_hogwild if hogwild else trainer.train
+            self._post_ui(self.log, f"权重同步: {'hogwild' if hogwild else 'local'}")
 
             while total_done < total_eps:
-                scores, max_tiles = trainer.train(
+                scores, max_tiles = train_fn(
                     per_thread, alpha, 0.05, 0.25, cores
                 )
 

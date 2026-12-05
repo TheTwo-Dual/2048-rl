@@ -69,6 +69,7 @@ python train_cpp.py --tuple 6 --threads 8 --batch 25
 | `--model` | `models/latest.npz` | 模型路径；不存在则新建 |
 | `--tuple` | 沿用模型 / 新建时 5 | `5` 或 `6` |
 | `--threads` | `4` | OpenMP 线程数 |
+| `--sync` | `auto` | `auto` / `local` / `hogwild`；6-tuple 自动用 `hogwild` |
 | `--batch` | `50` | 每线程每轮局数 |
 | `--episodes` | `0` | 总局数，0 表示无限 |
 | `--alpha` | `0.001` | TD 学习率 |
@@ -80,7 +81,8 @@ python train_cpp.py --tuple 6 --threads 8 --batch 25
 - `models/latest.npz`（供接续训练）
 - `models/model_{tuple}tuple_ep{N}.npz`（快照）
 
-GUI 训练：运行 `python main.py`，在“模型训练”页选择结构、核心数和总局数。
+GUI 训练：运行 `python main.py`，在“模型训练”页选择结构、核心数和总局数；
+“Hogwild 共享权重”默认开启，6-tuple 建议保持开启。
 
 性能提示：
 
@@ -88,7 +90,10 @@ GUI 训练：运行 `python main.py`，在“模型训练”页选择结构、�
   5-tuple、4 线程、`--batch 50` 实测约有 5 倍加速。
 - 游玩和 AI 提示优先使用 C++ `core.Searcher` 做 Expectimax；深度 2/3 不再明显卡界面，
   没有编译扩展时自动回退到 Python 实现。
-- `--batch` 越大，每轮复制/平均权重的固定开销摊得越薄；6-tuple 建议 `--batch >= 25`。
+- 6-tuple 默认使用 `--sync hogwild`：多线程共享同一份权重、原子更新，不再为每个线程
+  复制 288 MB 的权重表。4 线程实测约 278 → 1046 局/秒，峰值内存约 2.6 GB → 1.0 GB。
+  需要旧行为时用 `--sync local`。
+- `--batch` 越大，`local` 模式每轮复制/平均权重的固定开销摊得越薄；6-tuple 建议 `--batch >= 25`。
 - C++ 训练已修正“先滑动再合并”的语义，和 Python 引擎一致；旧模型仍可继续使用，
   但建议重新训练以消除旧轨迹的影响。
 

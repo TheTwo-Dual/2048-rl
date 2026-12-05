@@ -222,6 +222,22 @@ class CoreTests(unittest.TestCase):
         ])
         self.assertEqual(searcher.best_move(board, 2), (None, -float("inf")))
 
+    def test_hogwild_trains(self):
+        trainer = core.Trainer(5)
+        scores, max_tiles = trainer.train_hogwild(1, 0.001, 0.05, 0.25, 2)
+        self.assertEqual(len(scores), 2)
+        self.assertEqual(len(max_tiles), 2)
+        self.assertTrue(any(np.any(a != 0.0) for a in trainer.get_weights_np()))
+
+    def test_hogwild_single_thread_matches_local(self):
+        local = core.Trainer(5)
+        hogwild = core.Trainer(5)
+        local_scores, _ = local.train(2, 0.001, 0.05, 0.25, 1)
+        hogwild_scores, _ = hogwild.train_hogwild(2, 0.001, 0.05, 0.25, 1)
+        self.assertEqual(local_scores, hogwild_scores)
+        for a, b in zip(local.get_weights_np(), hogwild.get_weights_np()):
+            np.testing.assert_array_equal(a, b)
+
 
 if __name__ == "__main__":
     unittest.main()

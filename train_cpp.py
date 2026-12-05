@@ -41,6 +41,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--threads", type=int, default=4, help="OpenMP 线程数")
     parser.add_argument(
+        "--sync", choices=("auto", "local", "hogwild"), default="auto",
+        help="权重同步方式：auto=6-tuple 用 hogwild，5-tuple 用 local",
+    )
+    parser.add_argument(
         "--batch", type=int, default=50,
         help="每轮每个线程训练的局数（一轮总局数 = batch * threads）",
     )
@@ -107,8 +111,13 @@ def main() -> None:
     os.makedirs("models", exist_ok=True)
     trainer, tuple_len, patterns = load_or_create(args.model, args.tuple_len)
 
+    sync_mode = args.sync
+    if sync_mode == "auto":
+        sync_mode = "hogwild" if tuple_len == 6 else "local"
+    train_fn = trainer.train_hogwild if sync_mode == "hogwild" else trainer.train
+
     print("=========================================")
-    print(f"🚀 C++ OpenMP 训练 | {tuple_len}-tuple | {args.threads} 线程")
+    print(f"🚀 C++ OpenMP 训练 | {tuple_len}-tuple | {args.threads} 线程 | {sync_mode}")
     print(f"   模型: {args.model} | alpha={args.alpha} | p4=[{args.p4_min},{args.p4_max}]")
     print("=========================================")
 
@@ -120,7 +129,7 @@ def main() -> None:
 
     try:
         while args.episodes <= 0 or total_episodes < args.episodes:
-            scores, _ = trainer.train(
+            scores, _ = train_fn(
                 args.batch,
                 args.alpha,
                 args.p4_min,

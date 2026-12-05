@@ -251,9 +251,52 @@ public:
             weights[i][idxs[i]] += delta;
         }
     }
+
+    float evaluate_atomic(const int* grid) {
+        float val = 0.0f;
+        for (int i = 0; i < N_TUPLES; ++i) {
+            int idx = 0;
+            const int* pat = layout.patterns[i];
+            for (int j = 0; j < layout.pat_lens[i]; ++j) {
+                int v = grid[pat[j]];
+                if (v > MAX_LOG2) v = MAX_LOG2;
+                idx += v * layout.powers[i][j];
+            }
+            float w;
+            #pragma omp atomic read
+            w = weights[i][idx];
+            val += w;
+        }
+        return val;
+    }
+
+    void update_atomic(const int* grid, float target, float alpha) {
+        int idxs[N_TUPLES];
+        float current = 0.0f;
+        for (int i = 0; i < N_TUPLES; ++i) {
+            int idx = 0;
+            const int* pat = layout.patterns[i];
+            for (int j = 0; j < layout.pat_lens[i]; ++j) {
+                int v = grid[pat[j]];
+                if (v > MAX_LOG2) v = MAX_LOG2;
+                idx += v * layout.powers[i][j];
+            }
+            idxs[i] = idx;
+            float w;
+            #pragma omp atomic read
+            w = weights[i][idx];
+            current += w;
+        }
+        float delta = (target - current) * alpha;
+        for (int i = 0; i < N_TUPLES; ++i) {
+            #pragma omp atomic
+            weights[i][idxs[i]] += delta;
+        }
+    }
 };
 
-std::pair<int, int> play_episode(NtupleNet& net, float alpha, float p4, std::mt19937& rng) {
+template <bool ATOMIC>
+std::pair<int, int> play_episode_impl(NtupleNet& net, float alpha, float p4, std::mt19937& rng) {
     std::uniform_int_distribution<int> pos_dist(0, 15);
     std::uniform_real_distribution<float> rand_01(0.0f, 1.0f);
 
@@ -274,7 +317,8 @@ std::pair<int, int> play_episode(NtupleNet& net, float alpha, float p4, std::mt1
         for (int d = 0; d < 4; ++d) {
             int rw;
             if (move_grid(grid, d, afterstate, rw)) {
-                float val = net.evaluate(afterstate);
+                float val;
+                if constexpr (ATOMIC) { val = net.evaluate_atomic(afterstate); } else { val = net.evaluate(afterstate); }
                 if (val > best_val) {
                     best_val = val;
                     best_dir = d;
@@ -307,13 +351,14 @@ std::pair<int, int> play_episode(NtupleNet& net, float alpha, float p4, std::mt1
             for (int d = 0; d < 4; ++d) {
                 int dummy[16], rw;
                 if (move_grid(next_grid, d, dummy, rw)) {
-                    float v = net.evaluate(dummy);
+                    float v;
+                    if constexpr (ATOMIC) { v = net.evaluate_atomic(dummy); } else { v = net.evaluate(dummy); }
                     if (v > max_next) max_next = v;
                 }
             }
             target += max_next;
         }
-        net.update(afterstate, target, alpha);
+        if constexpr (ATOMIC) { net.update_atomic(afterstate, target, alpha); } else { net.update(afterstate, target, alpha); }
 
         for (int k = 0; k < 16; ++k) grid[k] = next_grid[k];
     }
@@ -323,6 +368,31 @@ std::pair<int, int> play_episode(NtupleNet& net, float alpha, float p4, std::mt1
         if (grid[i] > max_tile) max_tile = grid[i];
     }
     return {score, max_tile};
+}
+
+std::pair<int, int> play_episode(NtupleNet& net, float alpha, float p4, std::mt19937& rng) {
+    return play_episode_impl<false>(net, alpha, p4, rng);
+}
+
+std::pair<int, int> play_episode_hogwild(NtupleNet& net, float alpha, float p4, std::mt19937& rng) {
+    return play_episode_impl<true>(net, alpha, p4, rng);
+}
+
+std::pair<std::vector<int>, std::vector<int>> flatten_thread_results(
+    const std::vector<std::vector<int>>& thread_scores,
+    const std::vector<std::vector<int>>& thread_max_tiles)
+{
+    size_t total = 0;
+    for (const auto& scores : thread_scores) total += scores.size();
+
+    std::vector<int> flat_scores, flat_max;
+    flat_scores.reserve(total);
+    flat_max.reserve(total);
+    for (size_t t = 0; t < thread_scores.size(); ++t) {
+        flat_scores.insert(flat_scores.end(), thread_scores[t].begin(), thread_scores[t].end());
+        flat_max.insert(flat_max.end(), thread_max_tiles[t].begin(), thread_max_tiles[t].end());
+    }
+    return {std::move(flat_scores), std::move(flat_max)};
 }
 
 std::pair<std::vector<int>, std::vector<int>> train_inplace(
@@ -396,16 +466,63 @@ std::pair<std::vector<int>, std::vector<int>> train_inplace(
         }
     }
 
-    size_t total = 0;
-    for (int t = 0; t < num_threads; ++t) total += thread_scores[t].size();
-    std::vector<int> flat_scores, flat_max;
-    flat_scores.reserve(total);
-    flat_max.reserve(total);
-    for (int t = 0; t < num_threads; ++t) {
-        flat_scores.insert(flat_scores.end(), thread_scores[t].begin(), thread_scores[t].end());
-        flat_max.insert(flat_max.end(), thread_max_tiles[t].begin(), thread_max_tiles[t].end());
+    return flatten_thread_results(thread_scores, thread_max_tiles);
+}
+
+
+std::pair<std::vector<int>, std::vector<int>> train_hogwild_inplace(
+    std::vector<std::vector<float>>& global_weights,
+    int tuple_len,
+    int episodes_per_thread,
+    float alpha,
+    float p4_min,
+    float p4_max,
+    int num_threads)
+{
+    if (num_threads < 1) throw std::invalid_argument("num_threads must be >= 1");
+    if (episodes_per_thread < 0) throw std::invalid_argument("episodes_per_thread must be >= 0");
+    if (!(0.0f <= p4_min && p4_min <= p4_max && p4_max <= 1.0f)) {
+        throw std::invalid_argument("require 0 <= p4_min <= p4_max <= 1");
     }
-    return {std::move(flat_scores), std::move(flat_max)};
+
+    Layout layout;
+    build_layout(tuple_len, layout);
+
+    if (static_cast<int>(global_weights.size()) != N_TUPLES) {
+        throw std::invalid_argument("expected 12 weight tables");
+    }
+    for (int i = 0; i < N_TUPLES; ++i) {
+        if (static_cast<int>(global_weights[i].size()) != layout.table_sizes[i]) {
+            throw std::invalid_argument(
+                "weight table " + std::to_string(i) + " has size " +
+                std::to_string(global_weights[i].size()) + ", expected " +
+                std::to_string(layout.table_sizes[i]) +
+                " (tuple_len mismatch?)"
+            );
+        }
+    }
+
+    CUR_TUPLE_LEN = tuple_len;
+    NtupleNet net(tuple_len, global_weights);
+
+    std::vector<std::vector<int>> thread_scores(num_threads);
+    std::vector<std::vector<int>> thread_max_tiles(num_threads);
+
+    #pragma omp parallel num_threads(num_threads)
+    {
+        int tid = omp_get_thread_num();
+        std::mt19937 rng(42 + tid * 1000);
+        std::uniform_real_distribution<float> p4_dist(p4_min, p4_max);
+
+        for (int ep = 0; ep < episodes_per_thread; ++ep) {
+            auto res = play_episode_hogwild(net, alpha, p4_dist(rng), rng);
+            thread_scores[tid].push_back(res.first);
+            thread_max_tiles[tid].push_back(res.second);
+        }
+    }
+
+    global_weights = net.weights;
+    return flatten_thread_results(thread_scores, thread_max_tiles);
 }
 
 std::tuple<std::vector<std::vector<float>>, std::vector<int>, std::vector<int>> train_parallel(
@@ -520,6 +637,20 @@ public:
         int num_threads)
     {
         auto res = train_inplace(
+            net.weights, net.tuple_len, episodes_per_thread,
+            alpha, p4_min, p4_max, num_threads
+        );
+        return {std::move(res.first), std::move(res.second)};
+    }
+
+    std::tuple<std::vector<int>, std::vector<int>> train_hogwild(
+        int episodes_per_thread,
+        float alpha,
+        float p4_min,
+        float p4_max,
+        int num_threads)
+    {
+        auto res = train_hogwild_inplace(
             net.weights, net.tuple_len, episodes_per_thread,
             alpha, p4_min, p4_max, num_threads
         );
@@ -653,6 +784,13 @@ PYBIND11_MODULE(core, m) {
             py::arg("episodes_per_thread"), py::arg("alpha"),
             py::arg("p4_min"), py::arg("p4_max"), py::arg("num_threads"),
             "Train in place and return (scores, max_tiles)"
+        )
+        .def(
+            "train_hogwild", &Trainer::train_hogwild,
+            py::call_guard<py::gil_scoped_release>(),
+            py::arg("episodes_per_thread"), py::arg("alpha"),
+            py::arg("p4_min"), py::arg("p4_max"), py::arg("num_threads"),
+            "Train with shared weights and atomic updates; returns (scores, max_tiles)"
         )
         .def("set_weights", &Trainer::set_weights, py::arg("weights"))
         .def("get_weights", &Trainer::get_weights)
