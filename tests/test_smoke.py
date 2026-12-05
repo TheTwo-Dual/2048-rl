@@ -120,6 +120,23 @@ class ModelFormatTests(unittest.TestCase):
             self.assertEqual(patterns, PATTERNS_5)
             self.assertEqual(len(loaded), 12)
 
+    def test_async_checkpointer(self):
+        weights = [np.zeros(16 ** len(p), dtype=np.float32) for p in PATTERNS_5]
+        weights[0][0] = 1.5
+        with tempfile.TemporaryDirectory() as tmp:
+            path1 = os.path.join(tmp, "a.npz")
+            path2 = os.path.join(tmp, "b.npz")
+            checkpointer = model_io.AsyncCheckpointer()
+            checkpointer.submit(weights, (path1, path2, path1), 5, PATTERNS_5)
+            checkpointer.close()
+
+            self.assertTrue(os.path.exists(path1))
+            self.assertTrue(os.path.exists(path2))
+            loaded, tuple_len, patterns = model_io.load_model(path1)
+            self.assertEqual(tuple_len, 5)
+            self.assertEqual(patterns, PATTERNS_5)
+            self.assertEqual(loaded[0][0], 1.5)
+
     def test_patterns_for(self):
         self.assertEqual(patterns_for(5), PATTERNS_5)
         self.assertEqual(patterns_for(6), PATTERNS_6)

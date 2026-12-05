@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import glob
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Iterable, Optional, Sequence, Tuple
 
 import numpy as np
@@ -112,6 +114,57 @@ def save_model(
         data[f"w{i}"] = weight
     np.savez_compressed(path, **data)
     return path
+
+
+class AsyncCheckpointer:
+    """单后台线程写 checkpoint，训练线程只需复制一次权重。"""
+
+    def __init__(self) -> None:
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="checkpoint"
+        )
+        self._future = None
+        self._lock = threading.Lock()
+
+    def submit(
+        self,
+        weights: Sequence[np.ndarray],
+        paths: Iterable[str],
+        tuple_len: int,
+        patterns: Sequence[Sequence[int]],
+    ) -> None:
+        unique_paths = tuple(dict.fromkeys(paths))
+        if not unique_paths:
+            return
+        with self._lock:
+            previous = self._future
+            self._future = None
+            if previous is not None:
+                previous.result()
+            self._future = self._executor.submit(
+                self._write, weights, unique_paths, tuple_len, patterns
+            )
+
+    @staticmethod
+    def _write(
+        weights: Sequence[np.ndarray],
+        paths: Tuple[str, ...],
+        tuple_len: int,
+        patterns: Sequence[Sequence[int]],
+    ) -> None:
+        for path in paths:
+            save_model(path, weights, tuple_len, patterns)
+
+    def wait(self) -> None:
+        with self._lock:
+            future = self._future
+            self._future = None
+        if future is not None:
+            future.result()
+
+    def close(self) -> None:
+        self.wait()
+        self._executor.shutdown(wait=True)
 
 
 def load_model(

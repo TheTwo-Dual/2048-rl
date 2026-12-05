@@ -434,6 +434,7 @@ class MainApp:
         self.train_thread.start()
 
     def run_training(self, is_new, tuple_type, cores, total_eps, batch_size, hogwild):
+        self.checkpointer = model_io.AsyncCheckpointer()
         try:
             alpha = 0.001
 
@@ -503,15 +504,24 @@ class MainApp:
                 if total_done - last_save >= 500_000:
                     save_path = f"models/model_{tuple_type}tuple_ep{total_done}.npz"
                     weights = trainer.get_weights_np()
-                    self.save_model(weights, save_path, tuple_type, patterns)
-                    self.save_model(weights, model_io.DEFAULT_MODEL, tuple_type, patterns)
-                    self._post_ui(self.log, f"--> 自动保存至: {save_path}")
+                    self.checkpointer.submit(
+                        weights,
+                        (save_path, model_io.DEFAULT_MODEL),
+                        tuple_type,
+                        patterns,
+                    )
+                    self._post_ui(self.log, f"--> 后台保存至: {save_path}")
                     last_save = total_done
 
             final_path = f"models/model_{tuple_type}tuple_final.npz"
             weights = trainer.get_weights_np()
-            self.save_model(weights, final_path, tuple_type, patterns)
-            self.save_model(weights, model_io.DEFAULT_MODEL, tuple_type, patterns)
+            self.checkpointer.submit(
+                weights,
+                (final_path, model_io.DEFAULT_MODEL),
+                tuple_type,
+                patterns,
+            )
+            self.checkpointer.wait()
             self._post_ui(
                 self.log,
                 f"训练完成！模型已保存: {final_path} 和 {model_io.DEFAULT_MODEL}",
@@ -521,15 +531,15 @@ class MainApp:
         except Exception as e:
             self._post_ui(self.log, f"【训练异常】: {e}")
         finally:
-            self._post_ui(self.stop_train_ui)
+            try:
+                self.checkpointer.close()
+            finally:
+                self._post_ui(self.stop_train_ui)
 
     def update_stats(self, eps, avg, max_val):
         self.train_stats_var.set(
             f"当前局数: {eps} | 均分: {avg:.1f} | 最大数众数: {max_val}"
         )
-
-    def save_model(self, weights, path, tuple_len, patterns):
-        model_io.save_model(path, weights, tuple_len, patterns)
 
     def stop_train_ui(self):
         self.is_training = False

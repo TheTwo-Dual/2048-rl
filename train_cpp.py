@@ -87,12 +87,11 @@ def load_or_create(path: str, tuple_len: int | None):
     return trainer, tuple_len, patterns
 
 
-def save_checkpoint(trainer, tuple_len, patterns, total_episodes, args):
+def save_checkpoint(trainer, tuple_len, patterns, total_episodes, args, checkpointer):
     weights = trainer.get_weights_np()
     snapshot = f"models/model_{tuple_len}tuple_ep{total_episodes}.npz"
-    model_io.save_model(snapshot, weights, tuple_len, patterns)
-    model_io.save_model(args.model, weights, tuple_len, patterns)
-    print(f"--> 已保存: {snapshot} 和 {args.model}")
+    checkpointer.submit(weights, (snapshot, args.model), tuple_len, patterns)
+    print(f"--> 后台保存: {snapshot} 和 {args.model}")
 
 
 def main() -> None:
@@ -115,6 +114,7 @@ def main() -> None:
     if sync_mode == "auto":
         sync_mode = "hogwild" if tuple_len == 6 else "local"
     train_fn = trainer.train_hogwild if sync_mode == "hogwild" else trainer.train
+    checkpointer = model_io.AsyncCheckpointer()
 
     print("=========================================")
     print(f"🚀 C++ OpenMP 训练 | {tuple_len}-tuple | {args.threads} 线程 | {sync_mode}")
@@ -128,40 +128,43 @@ def main() -> None:
     start_time = time.time()
 
     try:
-        while args.episodes <= 0 or total_episodes < args.episodes:
-            scores, _ = train_fn(
-                args.batch,
-                args.alpha,
-                args.p4_min,
-                args.p4_max,
-                args.threads,
-            )
-            scores_history.extend(scores)
-            total_episodes += len(scores)
-
-            if total_episodes - last_log >= args.log_every:
-                recent = list(scores_history)
-                avg = float(np.mean(recent)) if recent else 0.0
-                elapsed = time.time() - start_time
-                speed = total_episodes / elapsed if elapsed > 0 else 0.0
-                print(
-                    f"局数: {total_episodes:8d} | 均分: {avg:8.1f} | "
-                    f"速度: {speed:7.1f} 局/秒 | 用时: {elapsed / 60:.1f} 分"
+        try:
+            while args.episodes <= 0 or total_episodes < args.episodes:
+                scores, _ = train_fn(
+                    args.batch,
+                    args.alpha,
+                    args.p4_min,
+                    args.p4_max,
+                    args.threads,
                 )
-                last_log = total_episodes
+                scores_history.extend(scores)
+                total_episodes += len(scores)
 
-            if total_episodes - last_save >= args.save_every:
-                save_checkpoint(trainer, tuple_len, patterns, total_episodes, args)
-                last_save = total_episodes
+                if total_episodes - last_log >= args.log_every:
+                    recent = list(scores_history)
+                    avg = float(np.mean(recent)) if recent else 0.0
+                    elapsed = time.time() - start_time
+                    speed = total_episodes / elapsed if elapsed > 0 else 0.0
+                    print(
+                        f"局数: {total_episodes:8d} | 均分: {avg:8.1f} | "
+                        f"速度: {speed:7.1f} 局/秒 | 用时: {elapsed / 60:.1f} 分"
+                    )
+                    last_log = total_episodes
 
-    except KeyboardInterrupt:
-        print("\n收到中断信号，保存当前进度...")
-        save_checkpoint(trainer, tuple_len, patterns, total_episodes, args)
-        return
+                if total_episodes - last_save >= args.save_every:
+                    save_checkpoint(trainer, tuple_len, patterns, total_episodes, args, checkpointer)
+                    last_save = total_episodes
 
-    if last_save != total_episodes:
-        save_checkpoint(trainer, tuple_len, patterns, total_episodes, args)
-    print("训练完成。")
+        except KeyboardInterrupt:
+            print("\n收到中断信号，保存当前进度...")
+            save_checkpoint(trainer, tuple_len, patterns, total_episodes, args, checkpointer)
+            return
+
+        if last_save != total_episodes:
+            save_checkpoint(trainer, tuple_len, patterns, total_episodes, args, checkpointer)
+    finally:
+        checkpointer.close()
+    print("训练完成，所有模型已保存。")
 
 
 if __name__ == "__main__":
