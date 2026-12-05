@@ -82,6 +82,12 @@ python train_cpp.py --tuple 6 --threads 8 --batch 25
 
 GUI 训练：运行 `python main.py`，在“模型训练”页选择结构、核心数和总局数。
 
+性能提示：
+
+- 训练时权重常驻 C++（`core.Trainer`），每轮不再在 Python list 与 C++ 表之间来回转换；
+  5-tuple、4 线程、`--batch 50` 实测约有 5 倍加速。
+- `--batch` 越大，每轮复制/平均权重的固定开销摊得越薄；6-tuple 建议 `--batch >= 25`。
+
 ---
 
 ## 🎮 游玩

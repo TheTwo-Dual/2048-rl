@@ -23,6 +23,11 @@ except ImportError as exc:  # pragma: no cover - 取决于是否编译了扩展
         "未找到 core 扩展，请先运行：python setup.py build_ext --inplace"
     ) from exc
 
+if not hasattr(core, "Trainer"):
+    raise SystemExit(
+        "core 扩展版本过旧，请重新运行：python setup.py build_ext --inplace"
+    )
+
 import model_io
 from config import patterns_for
 
@@ -61,25 +66,25 @@ def load_or_create(path: str, tuple_len: int | None):
                 f"模型 {path} 是 {file_tuple_len}-tuple，"
                 f"与 --tuple {tuple_len} 不匹配"
             )
-        weights = [w.tolist() for w in weights_np]
-        print(f"【接续训练】{path} ({tuple_len}-tuple, {len(weights)} 张表)")
+        trainer = core.Trainer(tuple_len)
+        trainer.set_weights_np(weights_np)
+        print(f"【接续训练】{path} ({tuple_len}-tuple, {len(weights_np)} 张表)")
     else:
         if tuple_len is None:
             tuple_len = 5
         patterns = patterns_for(tuple_len)
-        core.init_powers(tuple_len)
-        weights = core.get_empty_network(tuple_len)
+        trainer = core.Trainer(tuple_len)
         print(f"【全新训练】{tuple_len}-tuple")
 
-    core.init_powers(tuple_len)
     expected = [16 ** len(p) for p in patterns]
-    actual = [len(w) for w in weights]
+    actual = trainer.table_sizes()
     if actual != expected:
         raise SystemExit(f"权重表尺寸异常：实际 {actual}，期望 {expected}")
-    return weights, tuple_len, patterns
+    return trainer, tuple_len, patterns
 
 
-def save_checkpoint(weights, tuple_len, patterns, total_episodes, args):
+def save_checkpoint(trainer, tuple_len, patterns, total_episodes, args):
+    weights = trainer.get_weights_np()
     snapshot = f"models/model_{tuple_len}tuple_ep{total_episodes}.npz"
     model_io.save_model(snapshot, weights, tuple_len, patterns)
     model_io.save_model(args.model, weights, tuple_len, patterns)
@@ -100,7 +105,7 @@ def main() -> None:
         raise SystemExit("要求 0 <= --p4-min <= --p4-max <= 1")
 
     os.makedirs("models", exist_ok=True)
-    weights, tuple_len, patterns = load_or_create(args.model, args.tuple_len)
+    trainer, tuple_len, patterns = load_or_create(args.model, args.tuple_len)
 
     print("=========================================")
     print(f"🚀 C++ OpenMP 训练 | {tuple_len}-tuple | {args.threads} 线程")
@@ -115,8 +120,7 @@ def main() -> None:
 
     try:
         while args.episodes <= 0 or total_episodes < args.episodes:
-            weights, scores, _ = core.train_parallel(
-                weights,
+            scores, _ = trainer.train(
                 args.batch,
                 args.alpha,
                 args.p4_min,
@@ -138,16 +142,16 @@ def main() -> None:
                 last_log = total_episodes
 
             if total_episodes - last_save >= args.save_every:
-                save_checkpoint(weights, tuple_len, patterns, total_episodes, args)
+                save_checkpoint(trainer, tuple_len, patterns, total_episodes, args)
                 last_save = total_episodes
 
     except KeyboardInterrupt:
         print("\n收到中断信号，保存当前进度...")
-        save_checkpoint(weights, tuple_len, patterns, total_episodes, args)
+        save_checkpoint(trainer, tuple_len, patterns, total_episodes, args)
         return
 
     if last_save != total_episodes:
-        save_checkpoint(weights, tuple_len, patterns, total_episodes, args)
+        save_checkpoint(trainer, tuple_len, patterns, total_episodes, args)
     print("训练完成。")
 
 

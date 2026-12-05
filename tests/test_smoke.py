@@ -135,6 +135,25 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(Exception):
             core.train_parallel([[0.0] * 10 for _ in range(12)], 1, 0.001, 0.05, 0.25, 2)
 
+    def test_trainer_roundtrip_and_trains(self):
+        trainer = core.Trainer(5)
+        self.assertEqual(trainer.table_sizes(), [16 ** len(p) for p in PATTERNS_5])
+
+        scores, max_tiles = trainer.train(1, 0.001, 0.05, 0.25, 2)
+        self.assertEqual(len(scores), 2)
+        self.assertEqual(len(max_tiles), 2)
+
+        arrays = trainer.get_weights_np()
+        self.assertEqual(len(arrays), 12)
+        self.assertTrue(any(np.any(a != 0.0) for a in arrays))
+
+        trainer2 = core.Trainer(5)
+        trainer2.set_weights_np(arrays)
+        before = trainer2.get_weights_np()[0].copy()
+        scores2, _ = trainer2.train(1, 0.001, 0.05, 0.25, 2)
+        self.assertEqual(len(scores2), 2)
+        self.assertFalse(np.array_equal(trainer2.get_weights_np()[0], before))
+
 
 if __name__ == "__main__":
     unittest.main()

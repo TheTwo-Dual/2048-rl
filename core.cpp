@@ -4,12 +4,15 @@
 #endif
 
 #include <pybind11/pybind11.h>
+#include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <vector>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
+#include <cstring>
 #include <omp.h>
 
 namespace py = pybind11;
@@ -32,18 +35,19 @@ const int PAT_6[N_TUPLES][6] = {
     {0, 1, 4, 5, -1, -1}, {2, 3, 6, 7, -1, -1}, {8, 9, 12, 13, -1, -1}, {10, 11, 14, 15, -1, -1}
 };
 
-int TABLE_SIZES[N_TUPLES];
-int PAT_LENS[N_TUPLES];
-int POWERS[N_TUPLES][MAX_TUPLE_LEN];
-int CUR_PATTERNS[N_TUPLES][MAX_TUPLE_LEN];
-int CUR_TUPLE_LEN = 5;
-bool INITIALIZED = false;
+struct Layout {
+    int tuple_len;
+    int patterns[N_TUPLES][MAX_TUPLE_LEN];
+    int pat_lens[N_TUPLES];
+    int table_sizes[N_TUPLES];
+    int powers[N_TUPLES][MAX_TUPLE_LEN];
+};
 
-void init_powers(int tuple_len) {
+void build_layout(int tuple_len, Layout& layout) {
     if (tuple_len != 5 && tuple_len != 6) {
         throw std::invalid_argument("tuple_len must be 5 or 6");
     }
-    CUR_TUPLE_LEN = tuple_len;
+    layout.tuple_len = tuple_len;
 
     for (int i = 0; i < N_TUPLES; ++i) {
         int len = 0;
@@ -54,27 +58,32 @@ void init_powers(int tuple_len) {
             } else {
                 v = PAT_6[i][j];
             }
-            CUR_PATTERNS[i][j] = v;
+            layout.patterns[i][j] = v;
             if (v != -1) len = j + 1;
         }
-        PAT_LENS[i] = len;
+        layout.pat_lens[i] = len;
 
         int size = 1;
         for (int k = 0; k < len; ++k) size *= 16;
-        TABLE_SIZES[i] = size;
+        layout.table_sizes[i] = size;
 
-        for (int j = 0; j < MAX_TUPLE_LEN; ++j) POWERS[i][j] = 0;
-        for (int j = 0; j < len; ++j) {
-            int p = 1;
-            for (int k = 0; k < len - 1 - j; ++k) p *= 16;
-            POWERS[i][j] = p;
+        int p = 1;
+        for (int j = len - 1; j >= 0; --j) {
+            layout.powers[i][j] = p;
+            p *= 16;
+        }
+        for (int j = len; j < MAX_TUPLE_LEN; ++j) {
+            layout.powers[i][j] = 0;
         }
     }
-    INITIALIZED = true;
 }
 
-void ensure_initialized() {
-    if (!INITIALIZED) init_powers(CUR_TUPLE_LEN);
+int CUR_TUPLE_LEN = 5;
+
+void init_powers(int tuple_len) {
+    Layout layout;
+    build_layout(tuple_len, layout);
+    CUR_TUPLE_LEN = tuple_len;
 }
 
 int tuple_len_from_table_size(size_t size) {
@@ -155,27 +164,33 @@ bool is_game_over(const int* grid) {
 // ==========================================
 class NtupleNet {
 public:
+    int tuple_len;
+    Layout layout;
     std::vector<std::vector<float>> weights;
 
-    NtupleNet() {
-        ensure_initialized();
+    explicit NtupleNet(int tuple_len_ = 5) : tuple_len(tuple_len_) {
+        build_layout(tuple_len, layout);
         weights.resize(N_TUPLES);
         for (int i = 0; i < N_TUPLES; ++i) {
-            weights[i].assign(TABLE_SIZES[i], 0.0f);
+            weights[i].assign(layout.table_sizes[i], 0.0f);
         }
     }
 
+    NtupleNet(int tuple_len_, const std::vector<std::vector<float>>& w) : tuple_len(tuple_len_) {
+        build_layout(tuple_len, layout);
+        load(w);
+    }
+
     void load(const std::vector<std::vector<float>>& w) {
-        ensure_initialized();
         if (static_cast<int>(w.size()) != N_TUPLES) {
             throw std::invalid_argument("expected 12 weight tables");
         }
         for (int i = 0; i < N_TUPLES; ++i) {
-            if (static_cast<int>(w[i].size()) != TABLE_SIZES[i]) {
+            if (static_cast<int>(w[i].size()) != layout.table_sizes[i]) {
                 throw std::invalid_argument(
                     "weight table " + std::to_string(i) + " has size " +
                     std::to_string(w[i].size()) + ", expected " +
-                    std::to_string(TABLE_SIZES[i]) +
+                    std::to_string(layout.table_sizes[i]) +
                     " (tuple_len mismatch?)"
                 );
             }
@@ -187,11 +202,11 @@ public:
         float val = 0.0f;
         for (int i = 0; i < N_TUPLES; ++i) {
             int idx = 0;
-            const int* pat = CUR_PATTERNS[i];
-            for (int j = 0; j < PAT_LENS[i]; ++j) {
+            const int* pat = layout.patterns[i];
+            for (int j = 0; j < layout.pat_lens[i]; ++j) {
                 int v = grid[pat[j]];
                 if (v > MAX_LOG2) v = MAX_LOG2;
-                idx += v * POWERS[i][j];
+                idx += v * layout.powers[i][j];
             }
             val += weights[i][idx];
         }
@@ -199,17 +214,22 @@ public:
     }
 
     void update(const int* grid, float target, float alpha) {
-        float current = evaluate(grid);
-        float delta = (target - current) * alpha;
+        int idxs[N_TUPLES];
+        float current = 0.0f;
         for (int i = 0; i < N_TUPLES; ++i) {
             int idx = 0;
-            const int* pat = CUR_PATTERNS[i];
-            for (int j = 0; j < PAT_LENS[i]; ++j) {
+            const int* pat = layout.patterns[i];
+            for (int j = 0; j < layout.pat_lens[i]; ++j) {
                 int v = grid[pat[j]];
                 if (v > MAX_LOG2) v = MAX_LOG2;
-                idx += v * POWERS[i][j];
+                idx += v * layout.powers[i][j];
             }
-            weights[i][idx] += delta;
+            idxs[i] = idx;
+            current += weights[i][idx];
+        }
+        float delta = (target - current) * alpha;
+        for (int i = 0; i < N_TUPLES; ++i) {
+            weights[i][idxs[i]] += delta;
         }
     }
 };
@@ -230,6 +250,8 @@ std::pair<int, int> play_episode(NtupleNet& net, float alpha, float p4, std::mt1
     while (true) {
         int best_dir = -1;
         float best_val = -1e9f;
+        int best_after[16] = {0};
+        int best_reward = 0;
         for (int d = 0; d < 4; ++d) {
             int rw;
             if (move_grid(grid, d, afterstate, rw)) {
@@ -237,14 +259,15 @@ std::pair<int, int> play_episode(NtupleNet& net, float alpha, float p4, std::mt1
                 if (val > best_val) {
                     best_val = val;
                     best_dir = d;
+                    best_reward = rw;
+                    for (int k = 0; k < 16; ++k) best_after[k] = afterstate[k];
                 }
             }
         }
         if (best_dir == -1) break;
 
-        int reward;
-        move_grid(grid, best_dir, afterstate, reward);
-        score += reward;
+        for (int k = 0; k < 16; ++k) afterstate[k] = best_after[k];
+        score += best_reward;
 
         for (int k = 0; k < 16; ++k) next_grid[k] = afterstate[k];
         int empty[16];
@@ -258,8 +281,9 @@ std::pair<int, int> play_episode(NtupleNet& net, float alpha, float p4, std::mt1
         int spawn_idx = empty[empty_dist(rng)];
         next_grid[spawn_idx] = (rand_01(rng) < p4) ? 2 : 1;
 
-        float target = static_cast<float>(reward);
-        if (!is_game_over(next_grid)) {
+        float target = static_cast<float>(best_reward);
+        bool can_continue = (empty_cnt > 1) || !is_game_over(next_grid);
+        if (can_continue) {
             float max_next = -1e9f;
             for (int d = 0; d < 4; ++d) {
                 int dummy[16], rw;
@@ -282,8 +306,9 @@ std::pair<int, int> play_episode(NtupleNet& net, float alpha, float p4, std::mt1
     return {score, max_tile};
 }
 
-std::tuple<std::vector<std::vector<float>>, std::vector<int>, std::vector<int>> train_parallel(
-    std::vector<std::vector<float>> global_weights,
+std::pair<std::vector<int>, std::vector<int>> train_inplace(
+    std::vector<std::vector<float>>& global_weights,
+    int tuple_len,
     int episodes_per_thread,
     float alpha,
     float p4_min,
@@ -296,42 +321,38 @@ std::tuple<std::vector<std::vector<float>>, std::vector<int>, std::vector<int>> 
         throw std::invalid_argument("require 0 <= p4_min <= p4_max <= 1");
     }
 
-    if (!INITIALIZED) {
-        int inferred = 5;
-        if (!global_weights.empty()) {
-            inferred = tuple_len_from_table_size(global_weights[0].size());
-            if (inferred == 0) {
-                throw std::invalid_argument(
-                    "cannot infer tuple_len from w0 size; call init_powers(5|6) first"
-                );
-            }
-        }
-        init_powers(inferred);
-    }
+    Layout layout;
+    build_layout(tuple_len, layout);
 
     if (static_cast<int>(global_weights.size()) != N_TUPLES) {
         throw std::invalid_argument("expected 12 weight tables");
     }
     for (int i = 0; i < N_TUPLES; ++i) {
-        if (static_cast<int>(global_weights[i].size()) != TABLE_SIZES[i]) {
+        if (static_cast<int>(global_weights[i].size()) != layout.table_sizes[i]) {
             throw std::invalid_argument(
                 "weight table " + std::to_string(i) + " has size " +
                 std::to_string(global_weights[i].size()) + ", expected " +
-                std::to_string(TABLE_SIZES[i]) +
+                std::to_string(layout.table_sizes[i]) +
                 " (tuple_len mismatch?)"
             );
         }
     }
 
-    std::vector<std::vector<std::vector<float>>> local_weights(num_threads);
+    CUR_TUPLE_LEN = tuple_len;
+
+    std::vector<NtupleNet> local_nets;
+    local_nets.reserve(num_threads);
+    for (int t = 0; t < num_threads; ++t) {
+        local_nets.emplace_back(tuple_len, global_weights);
+    }
+
     std::vector<std::vector<int>> thread_scores(num_threads);
     std::vector<std::vector<int>> thread_max_tiles(num_threads);
 
     #pragma omp parallel num_threads(num_threads)
     {
         int tid = omp_get_thread_num();
-        NtupleNet local_net;
-        local_net.load(global_weights);
+        NtupleNet& local_net = local_nets[tid];
         std::mt19937 rng(42 + tid * 1000);
         std::uniform_real_distribution<float> p4_dist(p4_min, p4_max);
 
@@ -340,45 +361,160 @@ std::tuple<std::vector<std::vector<float>>, std::vector<int>, std::vector<int>> 
             thread_scores[tid].push_back(res.first);
             thread_max_tiles[tid].push_back(res.second);
         }
-        local_weights[tid] = local_net.weights;
     }
 
-    #pragma omp parallel for
+    const float inv = 1.0f / static_cast<float>(num_threads);
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
     for (int i = 0; i < N_TUPLES; ++i) {
-        for (int j = 0; j < TABLE_SIZES[i]; ++j) {
+        const int size = layout.table_sizes[i];
+        float* dst = global_weights[i].data();
+        for (int j = 0; j < size; ++j) {
             float sum = 0.0f;
-            for (int t = 0; t < num_threads; ++t) sum += local_weights[t][i][j];
-            global_weights[i][j] = sum / static_cast<float>(num_threads);
+            for (int t = 0; t < num_threads; ++t) {
+                sum += local_nets[t].weights[i][j];
+            }
+            dst[j] = sum * inv;
         }
     }
 
+    size_t total = 0;
+    for (int t = 0; t < num_threads; ++t) total += thread_scores[t].size();
     std::vector<int> flat_scores, flat_max;
+    flat_scores.reserve(total);
+    flat_max.reserve(total);
     for (int t = 0; t < num_threads; ++t) {
         flat_scores.insert(flat_scores.end(), thread_scores[t].begin(), thread_scores[t].end());
         flat_max.insert(flat_max.end(), thread_max_tiles[t].begin(), thread_max_tiles[t].end());
     }
-    return std::make_tuple(global_weights, flat_scores, flat_max);
+    return {std::move(flat_scores), std::move(flat_max)};
+}
+
+std::tuple<std::vector<std::vector<float>>, std::vector<int>, std::vector<int>> train_parallel(
+    std::vector<std::vector<float>> global_weights,
+    int episodes_per_thread,
+    float alpha,
+    float p4_min,
+    float p4_max,
+    int num_threads)
+{
+    int tuple_len = CUR_TUPLE_LEN;
+    if (!global_weights.empty()) {
+        int inferred = tuple_len_from_table_size(global_weights[0].size());
+        if (inferred == 0) {
+            throw std::invalid_argument(
+                "cannot infer tuple_len from w0 size; call init_powers(5|6) first"
+            );
+        }
+        tuple_len = inferred;
+    }
+
+    auto res = train_inplace(
+        global_weights, tuple_len, episodes_per_thread, alpha, p4_min, p4_max, num_threads
+    );
+    return {std::move(global_weights), std::move(res.first), std::move(res.second)};
 }
 
 std::vector<std::vector<float>> get_empty_network(int tuple_len) {
     init_powers(tuple_len);
-    NtupleNet net;
+    NtupleNet net(tuple_len);
     return net.weights;
 }
 
 std::vector<std::vector<int>> get_patterns(int tuple_len) {
     init_powers(tuple_len);
+    Layout layout;
+    build_layout(tuple_len, layout);
     std::vector<std::vector<int>> out(N_TUPLES);
     for (int i = 0; i < N_TUPLES; ++i) {
-        out[i].assign(CUR_PATTERNS[i], CUR_PATTERNS[i] + PAT_LENS[i]);
+        out[i].assign(layout.patterns[i], layout.patterns[i] + layout.pat_lens[i]);
     }
     return out;
 }
 
 std::vector<int> get_table_sizes() {
-    ensure_initialized();
-    return std::vector<int>(TABLE_SIZES, TABLE_SIZES + N_TUPLES);
+    Layout layout;
+    build_layout(CUR_TUPLE_LEN, layout);
+    return std::vector<int>(layout.table_sizes, layout.table_sizes + N_TUPLES);
 }
+
+// ==========================================
+// 训练器：权重常驻 C++，避免每轮和 Python 之间来回转换
+// ==========================================
+class Trainer {
+public:
+    NtupleNet net;
+
+    explicit Trainer(int tuple_len) : net(tuple_len) {
+        init_powers(tuple_len);
+    }
+
+    void set_weights(const std::vector<std::vector<float>>& w) {
+        net.load(w);
+    }
+
+    std::vector<std::vector<float>> get_weights() const {
+        return net.weights;
+    }
+
+    void set_weights_np(py::list arrays) {
+        if (py::len(arrays) != N_TUPLES) {
+            throw std::invalid_argument("expected 12 weight arrays");
+        }
+        using Array = py::array_t<float, py::array::c_style | py::array::forcecast>;
+        for (int i = 0; i < N_TUPLES; ++i) {
+            Array arr = Array::ensure(arrays[i]);
+            if (!arr) {
+                throw std::invalid_argument(
+                    "weight array " + std::to_string(i) + " is not a float32 array"
+                );
+            }
+            if (arr.ndim() != 1 || static_cast<int>(arr.size()) != net.layout.table_sizes[i]) {
+                throw std::invalid_argument(
+                    "weight array " + std::to_string(i) + " has invalid size"
+                );
+            }
+            std::memcpy(
+                net.weights[i].data(), arr.data(),
+                static_cast<size_t>(arr.size()) * sizeof(float)
+            );
+        }
+    }
+
+    py::list get_weights_np() const {
+        py::list out;
+        for (const auto& w : net.weights) {
+            py::array_t<float> arr(w.size());
+            std::memcpy(
+                arr.mutable_data(), w.data(),
+                w.size() * sizeof(float)
+            );
+            out.append(arr);
+        }
+        return out;
+    }
+
+    std::tuple<std::vector<int>, std::vector<int>> train(
+        int episodes_per_thread,
+        float alpha,
+        float p4_min,
+        float p4_max,
+        int num_threads)
+    {
+        auto res = train_inplace(
+            net.weights, net.tuple_len, episodes_per_thread,
+            alpha, p4_min, p4_max, num_threads
+        );
+        return {std::move(res.first), std::move(res.second)};
+    }
+
+    std::vector<int> table_sizes() const {
+        return std::vector<int>(net.layout.table_sizes, net.layout.table_sizes + N_TUPLES);
+    }
+
+    int tuple_len() const {
+        return net.tuple_len;
+    }
+};
 
 PYBIND11_MODULE(core, m) {
     m.def("train_parallel", &train_parallel, py::call_guard<py::gil_scoped_release>(), "Parallel train");
@@ -387,4 +523,20 @@ PYBIND11_MODULE(core, m) {
     m.def("get_patterns", &get_patterns, "Get patterns for a tuple length");
     m.def("get_table_sizes", &get_table_sizes, "Get current table sizes");
     m.def("get_tuple_len", []() { return CUR_TUPLE_LEN; });
+
+    py::class_<Trainer>(m, "Trainer")
+        .def(py::init<int>(), py::arg("tuple_len"))
+        .def(
+            "train", &Trainer::train,
+            py::call_guard<py::gil_scoped_release>(),
+            py::arg("episodes_per_thread"), py::arg("alpha"),
+            py::arg("p4_min"), py::arg("p4_max"), py::arg("num_threads"),
+            "Train in place and return (scores, max_tiles)"
+        )
+        .def("set_weights", &Trainer::set_weights, py::arg("weights"))
+        .def("get_weights", &Trainer::get_weights)
+        .def("set_weights_np", &Trainer::set_weights_np, py::arg("arrays"))
+        .def("get_weights_np", &Trainer::get_weights_np)
+        .def("table_sizes", &Trainer::table_sizes)
+        .def("tuple_len", &Trainer::tuple_len);
 }

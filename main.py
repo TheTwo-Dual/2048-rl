@@ -16,6 +16,11 @@ except ImportError as exc:  # pragma: no cover - 取决于是否编译了扩展
         "未找到 core 扩展，请先运行：python setup.py build_ext --inplace"
     ) from exc
 
+if not hasattr(core, "Trainer"):
+    raise SystemExit(
+        "core 扩展版本过旧，请重新运行：python setup.py build_ext --inplace"
+    )
+
 import model_io
 from agent import get_best_move
 from config import patterns_for
@@ -355,13 +360,12 @@ class MainApp:
 
     def run_training(self, is_new, tuple_type, cores, total_eps, batch_size):
         try:
-            core.init_powers(tuple_type)
             alpha = 0.001
 
             if is_new:
                 self._post_ui(self.log, f"开启新训练 ({tuple_type}-tuple)...")
                 patterns = patterns_for(tuple_type)
-                weights = core.get_empty_network(tuple_type)
+                trainer = core.Trainer(tuple_type)
             else:
                 path = self.train_model_cb.get()
                 self._post_ui(self.log, f"加载历史模型: {path} ...")
@@ -373,11 +377,11 @@ class MainApp:
                         f"与所选的 {tuple_type}-tuple 不匹配！",
                     )
                     return
-                core.init_powers(tuple_type)
-                weights = [w.tolist() for w in weights_np]
+                trainer = core.Trainer(tuple_type)
+                trainer.set_weights_np(weights_np)
 
             expected = [16 ** len(p) for p in patterns]
-            actual = [len(w) for w in weights]
+            actual = trainer.table_sizes()
             if actual != expected:
                 self._post_ui(
                     self.log,
@@ -392,8 +396,8 @@ class MainApp:
             per_thread = max(1, batch_size // cores)
 
             while total_done < total_eps:
-                weights, scores, max_tiles = core.train_parallel(
-                    weights, per_thread, alpha, 0.05, 0.25, cores
+                scores, max_tiles = trainer.train(
+                    per_thread, alpha, 0.05, 0.25, cores
                 )
 
                 recent_scores.extend(scores)
@@ -421,12 +425,14 @@ class MainApp:
 
                 if total_done - last_save >= 500_000:
                     save_path = f"models/model_{tuple_type}tuple_ep{total_done}.npz"
+                    weights = trainer.get_weights_np()
                     self.save_model(weights, save_path, tuple_type, patterns)
                     self.save_model(weights, model_io.DEFAULT_MODEL, tuple_type, patterns)
                     self._post_ui(self.log, f"--> 自动保存至: {save_path}")
                     last_save = total_done
 
             final_path = f"models/model_{tuple_type}tuple_final.npz"
+            weights = trainer.get_weights_np()
             self.save_model(weights, final_path, tuple_type, patterns)
             self.save_model(weights, model_io.DEFAULT_MODEL, tuple_type, patterns)
             self._post_ui(
