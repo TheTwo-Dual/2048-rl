@@ -1,17 +1,24 @@
+"""2048 AI Studio 2.0 — Tkinter console.
+
+Run:
+    python main.py
+"""
+
+from __future__ import annotations
+
 import os
 import queue
-import random
 import threading
 import tkinter as tk
 from collections import Counter
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import font as tkfont
+from tkinter import messagebox, ttk
 
 import numpy as np
-import pygame
 
 try:
     import core
-except ImportError as exc:  # pragma: no cover - 取决于是否编译了扩展
+except ImportError as exc:  # pragma: no cover - depends on the compiled extension
     raise SystemExit(
         "未找到 core 扩展，请先运行：python setup.py build_ext --inplace"
     ) from exc
@@ -22,378 +29,862 @@ if not hasattr(core, "Trainer"):
     )
 
 import model_io
-from agent import Searcher, get_best_move
 from config import patterns_for
-from engine import Board
-from spawn import RandomSpawn, apply_spawn
-from value import NTupleNetwork
+from game_ui import run_game
+from theme import (
+    ACCENT,
+    ACCENT_HOVER,
+    ACCENT_TEXT,
+    APP_VERSION,
+    BG,
+    BORDER,
+    CARD,
+    CARD_ALT,
+    CARD_HOVER,
+    FAINT,
+    FONT_CANDIDATES,
+    GOLD,
+    GREEN,
+    MONO_CANDIDATES,
+    MUTED,
+    RED,
+    SIDEBAR,
+    TEXT,
+)
 
-# ==========================================
-# Pygame 游戏渲染模块
-# ==========================================
-BG_COLOR = (187, 173, 160)
-EMPTY_COLOR = (205, 193, 180)
-FONT_COLOR_DARK = (119, 110, 101)
-FONT_COLOR_LIGHT = (249, 246, 242)
-TILE_COLORS = {
-    0: EMPTY_COLOR, 2: (238, 228, 218), 4: (237, 224, 200), 8: (242, 177, 121),
-    16: (245, 149, 99), 32: (246, 124, 95), 64: (246, 94, 59),
-    128: (237, 207, 114), 256: (237, 204, 97), 512: (237, 200, 80),
-    1024: (237, 197, 63), 2048: (237, 194, 46),
+PAGES = {
+    "auto": (
+        "自动游玩",
+        "让 AI 自动下棋，观察不同搜索深度下的走子质量。",
+    ),
+    "human": (
+        "人类游玩",
+        "方向键或 WASD 操作，H 键随时查看 AI 建议。",
+    ),
+    "fill": (
+        "手动填充",
+        "自己摆放新方块，让 AI 只负责每一步移动。",
+    ),
+    "train": (
+        "模型训练",
+        "C++ 多线程自我对弈，实时查看分数与最大方块。",
+    ),
 }
 
 
-def get_tile_color(value):
-    return TILE_COLORS.get(value, (60, 58, 50))
+def _pick_family(root: tk.Tk, candidates: tuple[str, ...]) -> str:
+    available = set(tkfont.families(root))
+    for name in candidates:
+        if name in available:
+            return name
+    return tkfont.nametofont("TkDefaultFont").actual("family")
 
 
-def run_game(mode, model_path, depth, show_op, root_window=None):
-    if not os.path.exists(model_path):
-        messagebox.showerror("错误", f"找不到模型: {model_path}")
-        return
+class SegmentedControl(tk.Frame):
+    """A flat, button-based segmented selector."""
 
-    net = NTupleNetwork.load(model_path)
-    searcher = Searcher(net) if hasattr(core, "Searcher") else None
-
-    def choose_move(board):
-        if searcher is not None:
-            return searcher.best_move(board, depth)
-        return get_best_move(board, net, depth)
-
-    pygame.init()
-    screen = pygame.display.set_mode((400, 500))
-    title = {"auto": "自动游玩", "fill": "手动填充", "human": "人类游玩"}.get(mode, mode)
-    pygame.display.set_caption(f"2048 AI - {title}")
-
-    font_score = pygame.font.Font(None, 24)
-    font_tile = pygame.font.Font(None, 36)
-    font_small = pygame.font.Font(None, 24)
-    font_tip = pygame.font.Font(None, 20)
-    font_arrow = pygame.font.Font(None, 40)
-    op_map = {"up": "↑", "down": "↓", "left": "←", "right": "→"}
-
-    clock = pygame.time.Clock()
-    spawner = RandomSpawn(p4_range=(0.05, 0.25), seed=None)
-
-    def new_board():
-        # 每局重新采样 p4，保持与训练时的 domain randomization 一致。
-        spawner.new_episode()
-        cells = [(r, c) for r in range(4) for c in range(4)]
-        random.shuffle(cells)
-        board = Board()
-        return (
-            board.with_tile(cells[0][0], cells[0][1], 2)
-            .with_tile(cells[1][0], cells[1][1], 2)
-        )
-
-    board = new_board()
-    running = True
-    auto_play = (mode == "auto")
-    step_delay = 50
-    need_player_input = (mode == "fill")
-    last_op = ""
-    hint_enabled = (mode == "human" and show_op)
-    hint_dir = None
-
-    def update_hint():
-        nonlocal hint_dir
-        if hint_enabled and not board.is_game_over():
-            hint_dir, _ = choose_move(board)
-        else:
-            hint_dir = None
-
-    if mode == "human" and hint_enabled:
-        update_hint()
-
-    while running:
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                running = False
-            elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_ESCAPE:
-                    running = False
-                elif event.key == pygame.K_r:
-                    board = new_board()
-                    auto_play = (mode == "auto")
-                    need_player_input = (mode == "fill")
-                    last_op = ""
-                    if mode == "human":
-                        update_hint()
-                elif event.key == pygame.K_SPACE and mode == "auto":
-                    auto_play = not auto_play
-                elif mode == "human":
-                    if event.key == pygame.K_h:
-                        hint_enabled = not hint_enabled
-                        update_hint()
-                    else:
-                        direction = {
-                            pygame.K_UP: "up", pygame.K_w: "up",
-                            pygame.K_DOWN: "down", pygame.K_s: "down",
-                            pygame.K_LEFT: "left", pygame.K_a: "left",
-                            pygame.K_RIGHT: "right", pygame.K_d: "right",
-                        }.get(event.key)
-                        if direction and not board.is_game_over():
-                            afterstate, _, changed = board.move(direction)
-                            if changed:
-                                last_op = direction
-                                board = apply_spawn(afterstate, spawner)
-                                update_hint()
-            elif event.type == pygame.MOUSEBUTTONDOWN and mode == "fill":
-                if need_player_input and not board.is_game_over():
-                    x, y = event.pos
-                    if 60 <= y < 460:
-                        c, r = (x - 10) // 100, (y - 60) // 100
-                        if 0 <= r < 4 and 0 <= c < 4 and board.grid[r][c] == 0:
-                            val = 2 if event.button == 1 else 4
-                            board = board.with_tile(r, c, val)
-                            need_player_input = False
-
-                            best_dir, _ = choose_move(board)
-                            if best_dir is not None:
-                                last_op = best_dir
-                                board, _, _ = board.move(best_dir)
-                            # 即使 AI 无路可走也恢复输入；终局由 is_game_over 拦截。
-                            need_player_input = True
-
-        if mode == "auto" and auto_play and not board.is_game_over():
-            best_dir, _ = choose_move(board)
-            if best_dir:
-                last_op = best_dir
-                afterstate, _, _ = board.move(best_dir)
-                board = apply_spawn(afterstate, spawner)
-            else:
-                auto_play = False
-
-        screen.fill(BG_COLOR)
-        score_text = font_score.render(f"Score: {board.score}", True, FONT_COLOR_LIGHT)
-        screen.blit(score_text, (20, 10))
-
-        if show_op and last_op:
-            op_text = font_arrow.render(op_map.get(last_op, ""), True, FONT_COLOR_DARK)
-            screen.blit(op_text, (350, 10))
-
-        if mode == "human" and hint_enabled:
-            hint_text = f"HINT: {op_map[hint_dir]}" if hint_dir else "HINT: NONE"
-            screen.blit(font_small.render(hint_text, True, (30, 120, 60)), (245, 10))
-
-        if mode == "auto" and not auto_play:
-            screen.blit(font_small.render("PAUSED (Space)", True, FONT_COLOR_DARK), (250, 12))
-
-        for r in range(4):
-            for c in range(4):
-                value = board.grid[r][c]
-                rect = pygame.Rect(c * 100 + 10, r * 100 + 60, 90, 90)
-                pygame.draw.rect(screen, get_tile_color(value), rect, border_radius=5)
-                if value != 0:
-                    color = FONT_COLOR_DARK if value in (2, 4) else FONT_COLOR_LIGHT
-                    font = font_tile if value < 100 else font_small
-                    text = font.render(str(value), True, color)
-                    screen.blit(text, text.get_rect(center=rect.center))
-
-        if board.is_game_over():
-            screen.blit(
-                font_score.render("GAME OVER - Press R", True, (200, 50, 50)),
-                (90, 465),
+    def __init__(
+        self,
+        master,
+        options,
+        variable,
+        font_family: str,
+        command=None,
+    ):
+        super().__init__(master, bg=CARD)
+        self.variable = variable
+        self.command = command
+        self.buttons: dict[object, tk.Button] = {}
+        for value, label in options:
+            button = tk.Button(
+                self,
+                text=label,
+                command=lambda v=value: self._select(v),
+                font=(font_family, 9, "bold"),
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                cursor="hand2",
+                padx=10,
+                pady=6,
             )
-        elif mode == "fill" and need_player_input:
-            screen.blit(
-                font_small.render("Left-Click: 2 | Right-Click: 4", True, FONT_COLOR_LIGHT),
-                (70, 465),
-            )
-        elif mode == "human":
-            screen.blit(
-                font_tip.render(
-                    "Arrows/WASD: Move  |  H: Hint  |  R: Restart",
-                    True, FONT_COLOR_LIGHT,
-                ),
-                (15, 468),
+            button.pack(side=tk.LEFT, padx=(0, 4))
+            self.buttons[value] = button
+        self.variable.trace_add("write", lambda *_: self._refresh())
+        self._refresh()
+
+    def _select(self, value) -> None:
+        self.variable.set(value)
+        if self.command is not None:
+            self.command()
+
+    def _refresh(self) -> None:
+        current = self.variable.get()
+        for value, button in self.buttons.items():
+            active = current == value
+            button.configure(
+                bg=ACCENT if active else CARD_ALT,
+                fg=ACCENT_TEXT if active else MUTED,
+                activebackground=ACCENT_HOVER if active else CARD_HOVER,
+                activeforeground=ACCENT_TEXT if active else TEXT,
             )
 
-        pygame.display.flip()
-        if mode == "auto" and auto_play:
-            pygame.time.wait(step_delay)
-        else:
-            clock.tick(60)
 
-    pygame.quit()
-
-
-# ==========================================
-# Tkinter GUI 主界面
-# ==========================================
 class MainApp:
-    def __init__(self, root):
+    def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("2048 AI 终极控制台")
-        self.root.geometry("500x600")
+        self.root.title(f"2048 AI Studio v{APP_VERSION}")
+        self.root.geometry("1120x760")
+        self.root.minsize(1000, 700)
+        self.root.configure(bg=BG)
 
-        self.notebook = ttk.Notebook(root)
-        self.notebook.pack(expand=True, fill="both", padx=10, pady=10)
-
-        self.tab_auto = ttk.Frame(self.notebook)
-        self.tab_human = ttk.Frame(self.notebook)
-        self.tab_fill = ttk.Frame(self.notebook)
-        self.tab_train = ttk.Frame(self.notebook)
-
-        self.notebook.add(self.tab_auto, text="自动游玩")
-        self.notebook.add(self.tab_human, text="人类游玩")
-        self.notebook.add(self.tab_fill, text="手动填充")
-        self.notebook.add(self.tab_train, text="模型训练")
-
-        self.setup_auto_tab()
-        self.setup_human_tab()
-        self.setup_fill_tab()
-        self.setup_train_tab()
-        self.refresh_models()
+        self.font_family = _pick_family(root, FONT_CANDIDATES)
+        self.mono_family = _pick_family(root, MONO_CANDIDATES)
+        self.root.option_add("*tearOff", False)
 
         self.is_training = False
-        self.train_thread = None
+        self.stop_event = threading.Event()
         self._ui_queue: queue.Queue = queue.Queue()
+        self.current_page = ""
+        self.pages: dict[str, tk.Frame] = {}
+        self.nav_items: dict[str, tuple[tk.Frame, tk.Button]] = {}
+        self.game_widgets: dict[str, dict] = {}
+        self.model_combos: list[ttk.Combobox] = []
+
+        self._setup_styles()
+        self._build_shell()
+        self._build_sidebar()
+        self._build_header()
+        self._build_pages()
+        self.refresh_models()
+        self.show_page("auto")
+
+        self.root.bind("<Control-Key-1>", lambda _e: self.show_page("auto"))
+        self.root.bind("<Control-Key-2>", lambda _e: self.show_page("human"))
+        self.root.bind("<Control-Key-3>", lambda _e: self.show_page("fill"))
+        self.root.bind("<Control-Key-4>", lambda _e: self.show_page("train"))
+        self.root.bind("<F5>", lambda _e: self.refresh_models())
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._poll_ui_queue)
 
-    def refresh_models(self):
-        if not os.path.exists("models"):
-            os.makedirs("models")
-        files = model_io.list_models("models")
+    # ------------------------------------------------------------------
+    # Theme and shell
+    # ------------------------------------------------------------------
+    def _setup_styles(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
 
-        for combo in [
-            self.auto_model_cb, self.human_model_cb,
-            self.fill_model_cb, self.train_model_cb,
-        ]:
+        family = self.font_family
+        style.configure(
+            "TLabel", background=BG, foreground=TEXT, font=(family, 10)
+        )
+        style.configure(
+            "Muted.TLabel", background=BG, foreground=MUTED, font=(family, 10)
+        )
+        style.configure(
+            "Card.TLabel", background=CARD, foreground=TEXT, font=(family, 10)
+        )
+        style.configure(
+            "CardMuted.TLabel", background=CARD, foreground=MUTED, font=(family, 10)
+        )
+        style.configure(
+            "CardH2.TLabel", background=CARD, foreground=TEXT,
+            font=(family, 17, "bold"),
+        )
+        style.configure(
+            "CardEyebrow.TLabel", background=CARD, foreground=ACCENT,
+            font=(family, 8, "bold"),
+        )
+
+        style.configure(
+            "TButton", background=CARD_ALT, foreground=TEXT,
+            font=(family, 10), padding=(12, 8), borderwidth=0,
+        )
+        style.map(
+            "TButton",
+            background=[("active", CARD_HOVER), ("disabled", CARD)],
+            foreground=[("disabled", FAINT)],
+        )
+        style.configure(
+            "Accent.TButton", background=ACCENT, foreground=ACCENT_TEXT,
+            font=(family, 11, "bold"), padding=(18, 11), borderwidth=0,
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("active", ACCENT_HOVER), ("disabled", "#3a2a1e")],
+            foreground=[("disabled", MUTED)],
+        )
+        style.configure(
+            "Ghost.TButton", background=CARD_ALT, foreground=TEXT,
+            font=(family, 9), padding=(10, 7), borderwidth=0,
+        )
+        style.map(
+            "Ghost.TButton",
+            background=[("active", CARD_HOVER), ("disabled", CARD)],
+            foreground=[("disabled", FAINT)],
+        )
+        style.configure(
+            "Danger.TButton", background="#2a1a1e", foreground=RED,
+            font=(family, 9, "bold"), padding=(10, 8), borderwidth=0,
+        )
+        style.map(
+            "Danger.TButton",
+            background=[("active", "#3a2026"), ("disabled", CARD)],
+            foreground=[("disabled", FAINT)],
+        )
+
+        style.configure(
+            "TCombobox",
+            fieldbackground=CARD_ALT, background=CARD_ALT, foreground=TEXT,
+            arrowcolor=MUTED, bordercolor=BORDER, lightcolor=CARD_ALT,
+            darkcolor=CARD_ALT, padding=8, font=(family, 10),
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", CARD_ALT)],
+            foreground=[("readonly", TEXT)],
+            selectbackground=[("readonly", CARD_ALT)],
+            selectforeground=[("readonly", TEXT)],
+            background=[("active", CARD_HOVER)],
+        )
+        style.configure(
+            "TEntry", fieldbackground=CARD_ALT, foreground=TEXT,
+            bordercolor=BORDER, lightcolor=CARD_ALT, darkcolor=CARD_ALT,
+            padding=8, font=(family, 10),
+        )
+        style.configure(
+            "TSpinbox", fieldbackground=CARD_ALT, background=CARD_ALT,
+            foreground=TEXT, bordercolor=BORDER, lightcolor=CARD_ALT,
+            darkcolor=CARD_ALT, padding=7, font=(family, 10),
+        )
+        style.configure(
+            "Card.TCheckbutton", background=CARD, foreground=TEXT,
+            font=(family, 10), focuscolor=CARD,
+            indicatorbackground=CARD_ALT, indicatorforeground=ACCENT,
+            upperbordercolor=BORDER, lowerbordercolor=BORDER,
+        )
+        style.map(
+            "Card.TCheckbutton",
+            background=[("active", CARD)],
+            foreground=[("active", TEXT)],
+        )
+        style.configure(
+            "Horizontal.TProgressbar",
+            troughcolor=CARD_ALT, background=ACCENT, bordercolor=CARD_ALT,
+            lightcolor=ACCENT, darkcolor=ACCENT, thickness=8,
+        )
+        style.configure(
+            "Vertical.TScrollbar",
+            background=CARD_ALT, troughcolor=BG, bordercolor=BG,
+            arrowcolor=MUTED,
+        )
+
+    def _build_shell(self) -> None:
+        shell = tk.Frame(self.root, bg=BG)
+        shell.pack(fill=tk.BOTH, expand=True)
+
+        self.sidebar = tk.Frame(shell, bg=SIDEBAR, width=232)
+        self.sidebar.pack(side=tk.LEFT, fill=tk.Y)
+        self.sidebar.pack_propagate(False)
+
+        self.main = tk.Frame(shell, bg=BG)
+        self.main.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+    def _build_sidebar(self) -> None:
+        brand = tk.Frame(self.sidebar, bg=SIDEBAR)
+        brand.pack(fill=tk.X, padx=20, pady=(24, 28))
+
+        logo = tk.Frame(brand, bg=ACCENT, width=48, height=48)
+        logo.pack(side=tk.LEFT)
+        logo.pack_propagate(False)
+        tk.Label(
+            logo, text="2048", bg=ACCENT, fg=ACCENT_TEXT,
+            font=(self.font_family, 11, "bold"),
+        ).pack(expand=True)
+
+        brand_text = tk.Frame(brand, bg=SIDEBAR)
+        brand_text.pack(side=tk.LEFT, padx=(12, 0))
+        tk.Label(
+            brand_text, text="AI Studio", bg=SIDEBAR, fg=TEXT,
+            font=(self.font_family, 16, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            brand_text, text=f"v{APP_VERSION}", bg=SIDEBAR, fg=MUTED,
+            font=(self.font_family, 9),
+        ).pack(anchor="w")
+
+        tk.Label(
+            self.sidebar, text="工作区", bg=SIDEBAR, fg=FAINT,
+            font=(self.font_family, 8, "bold"),
+        ).pack(anchor="w", padx=24, pady=(0, 8))
+
+        for key, label in (
+            ("auto", "自动游玩"),
+            ("human", "人类游玩"),
+            ("fill", "手动填充"),
+            ("train", "模型训练"),
+        ):
+            item = tk.Frame(self.sidebar, bg=SIDEBAR)
+            item.pack(fill=tk.X, padx=12, pady=2)
+            bar = tk.Frame(item, bg=SIDEBAR, width=3)
+            bar.pack(side=tk.LEFT, fill=tk.Y)
+            button = tk.Button(
+                item,
+                text=f"   {label}",
+                anchor="w",
+                command=lambda k=key: self.show_page(k),
+                font=(self.font_family, 11),
+                bg=SIDEBAR,
+                fg=MUTED,
+                activebackground=CARD,
+                activeforeground=TEXT,
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                cursor="hand2",
+                padx=10,
+                pady=10,
+            )
+            button.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            button.bind(
+                "<Enter>", lambda _e, k=key: self._hover_nav(k, True)
+            )
+            button.bind(
+                "<Leave>", lambda _e, k=key: self._hover_nav(k, False)
+            )
+            self.nav_items[key] = (bar, button)
+
+        bottom = tk.Frame(self.sidebar, bg=SIDEBAR)
+        bottom.pack(side=tk.BOTTOM, fill=tk.X, padx=16, pady=16)
+
+        card = tk.Frame(
+            bottom, bg=CARD, highlightbackground=BORDER, highlightthickness=1
+        )
+        card.pack(fill=tk.X)
+        tk.Label(
+            card, text="快捷操作", bg=CARD, fg=ACCENT,
+            font=(self.font_family, 9, "bold"),
+        ).pack(anchor="w", padx=14, pady=(12, 4))
+        for text in ("Ctrl 1-4   切换页面", "F5         刷新模型", "Esc        退出游戏"):
+            tk.Label(
+                card, text=text, bg=CARD, fg=MUTED,
+                font=(self.font_family, 8), anchor="w",
+            ).pack(fill=tk.X, padx=14, pady=2)
+        self.sidebar_model_var = tk.StringVar(value="models/  ·  0 个模型")
+        tk.Label(
+            card, textvariable=self.sidebar_model_var, bg=CARD, fg=FAINT,
+            font=(self.font_family, 8), anchor="w",
+        ).pack(fill=tk.X, padx=14, pady=(8, 12))
+
+    def _build_header(self) -> None:
+        header = tk.Frame(self.main, bg=BG)
+        header.pack(fill=tk.X, padx=32, pady=(24, 8))
+
+        left = tk.Frame(header, bg=BG)
+        left.pack(side=tk.LEFT)
+        self.page_title_var = tk.StringVar()
+        self.page_subtitle_var = tk.StringVar()
+        tk.Label(
+            left, textvariable=self.page_title_var, bg=BG, fg=TEXT,
+            font=(self.font_family, 25, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            left, textvariable=self.page_subtitle_var, bg=BG, fg=MUTED,
+            font=(self.font_family, 10),
+        ).pack(anchor="w", pady=(4, 0))
+
+        right = tk.Frame(header, bg=BG)
+        right.pack(side=tk.RIGHT)
+        version, _ = self._pill(right, f"v{APP_VERSION}", MUTED, CARD)
+        version.pack(side=tk.LEFT, padx=(0, 10))
+
+        status = tk.Frame(right, bg=BG)
+        status.pack(side=tk.LEFT)
+        self.status_dot = tk.Label(
+            status, text="●", bg=BG, fg=GREEN, font=(self.font_family, 10)
+        )
+        self.status_dot.pack(side=tk.LEFT, padx=(0, 5))
+        self.status_text = tk.Label(
+            status, text="就绪", bg=BG, fg=MUTED,
+            font=(self.font_family, 9),
+        )
+        self.status_text.pack(side=tk.LEFT)
+
+        self.content = tk.Frame(self.main, bg=BG)
+        self.content.pack(fill=tk.BOTH, expand=True, padx=32, pady=(8, 24))
+
+    def _pill(self, parent, text: str, fg: str, bg: str):
+        outer = tk.Frame(parent, bg=BORDER)
+        label = tk.Label(
+            outer, text=text, bg=bg, fg=fg,
+            font=(self.font_family, 9, "bold"), padx=10, pady=5,
+        )
+        label.pack(padx=1, pady=1)
+        return outer, label
+
+    def _card(self, parent) -> tk.Frame:
+        return tk.Frame(
+            parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1
+        )
+
+    # ------------------------------------------------------------------
+    # Pages
+    # ------------------------------------------------------------------
+    def _build_pages(self) -> None:
+        self.pages["auto"] = self._build_game_page(
+            "auto",
+            "auto",
+            "自动游玩",
+            "AI 会连续选择最佳动作，直到棋盘无法移动。",
+            (
+                "适合观察模型棋力与搜索速度。",
+                "深度 4/5 会启用置换表，棋力更强但更慢。",
+                "运行时可随时暂停、重开或退出。",
+            ),
+            (
+                ("Space", "暂停 / 继续"),
+                ("R", "重开一局"),
+                ("Esc", "退出游戏窗口"),
+            ),
+        )
+        self.pages["human"] = self._build_game_page(
+            "human",
+            "human",
+            "人类游玩",
+            "你负责操作，AI 在旁边给出提示。",
+            (
+                "方向键或 WASD 移动方块。",
+                "按 H 开关 AI 提示，提示会显示推荐方向。",
+                "提示由当前搜索深度决定。",
+            ),
+            (
+                ("方向键 / WASD", "移动"),
+                ("H", "开关 AI 提示"),
+                ("R", "重开一局"),
+            ),
+        )
+        self.pages["fill"] = self._build_game_page(
+            "fill",
+            "fill",
+            "手动填充",
+            "你决定新方块的位置和数值，AI 只负责移动。",
+            (
+                "左键在空格放 2，右键放 4。",
+                "放好后 AI 自动走一步。",
+                "适合构造特定局面做实验。",
+            ),
+            (
+                ("左键", "放置 2"),
+                ("右键", "放置 4"),
+                ("R", "重开一局"),
+            ),
+        )
+        self.pages["train"] = self._build_train_page()
+
+    def _build_game_page(
+        self,
+        key: str,
+        mode: str,
+        title: str,
+        description: str,
+        bullets: tuple[str, ...],
+        controls: tuple[tuple[str, str], ...],
+    ) -> tk.Frame:
+        page = tk.Frame(self.content, bg=BG)
+        page.grid_columnconfigure(0, weight=3, uniform="game")
+        page.grid_columnconfigure(1, weight=2, uniform="game")
+        page.grid_rowconfigure(0, weight=1)
+
+        left = self._card(page)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        right = self._card(page)
+        right.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+
+        body = tk.Frame(left, bg=CARD)
+        body.pack(fill=tk.BOTH, expand=True, padx=22, pady=22)
+
+        tk.Label(
+            body, text="MODEL & SEARCH", bg=CARD, fg=ACCENT,
+            font=(self.font_family, 8, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            body, text=title, bg=CARD, fg=TEXT,
+            font=(self.font_family, 20, "bold"),
+        ).pack(anchor="w", pady=(4, 4))
+        tk.Label(
+            body, text=description, bg=CARD, fg=MUTED,
+            font=(self.font_family, 10), wraplength=470, justify=tk.LEFT,
+        ).pack(anchor="w")
+
+        tk.Label(
+            body, text="模型文件", bg=CARD, fg=TEXT,
+            font=(self.font_family, 9, "bold"),
+        ).pack(anchor="w", pady=(22, 6))
+        model_row = tk.Frame(body, bg=CARD)
+        model_row.pack(fill=tk.X)
+        combo = ttk.Combobox(model_row, state="readonly", font=(self.font_family, 10))
+        combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(
+            model_row, text="刷新", style="Ghost.TButton",
+            command=self.refresh_models,
+        ).pack(side=tk.LEFT, padx=(8, 0))
+        self.model_combos.append(combo)
+
+        tk.Label(
+            body, text="思考深度", bg=CARD, fg=TEXT,
+            font=(self.font_family, 9, "bold"),
+        ).pack(anchor="w", pady=(20, 8))
+        depth_var = tk.IntVar(value=2)
+        depth_control = SegmentedControl(
+            body,
+            ((1, "1 极快"), (2, "2 默认"), (3, "3 更强"),
+             (4, "4 深层"), (5, "5 最深")),
+            depth_var,
+            self.font_family,
+        )
+        depth_control.pack(anchor="w")
+        tk.Label(
+            body,
+            text="深度 4/5 使用精确置换表；搜索越深，棋力越强。",
+            bg=CARD, fg=FAINT, font=(self.font_family, 8),
+        ).pack(anchor="w", pady=(8, 0))
+
+        show_var = tk.BooleanVar(value=True)
+        if mode != "fill":
+            text = "显示 AI 提示" if mode == "human" else "显示 AI 最新操作"
+            ttk.Checkbutton(
+                body, text=text, variable=show_var,
+                style="Card.TCheckbutton",
+            ).pack(anchor="w", pady=(18, 0))
+
+        ttk.Button(
+            body,
+            text=f"启动 · {title}",
+            style="Accent.TButton",
+            command=lambda: self.start_game(
+                mode,
+                self.game_widgets[key]["model"].get(),
+                self.game_widgets[key]["depth"].get(),
+                self.game_widgets[key]["show"].get(),
+            ),
+        ).pack(fill=tk.X, pady=(24, 0))
+        tk.Label(
+            body, text="启动后主窗口会隐藏，关闭游戏窗口即可返回。",
+            bg=CARD, fg=FAINT, font=(self.font_family, 8),
+        ).pack(anchor="w", pady=(10, 0))
+
+        right_body = tk.Frame(right, bg=CARD)
+        right_body.pack(fill=tk.BOTH, expand=True, padx=22, pady=22)
+        tk.Label(
+            right_body, text="GUIDE", bg=CARD, fg=ACCENT,
+            font=(self.font_family, 8, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            right_body, text="玩法说明", bg=CARD, fg=TEXT,
+            font=(self.font_family, 18, "bold"),
+        ).pack(anchor="w", pady=(4, 12))
+        for text in bullets:
+            self._bullet(right_body, text)
+
+        tk.Frame(right_body, bg=BORDER, height=1).pack(
+            fill=tk.X, pady=(18, 14)
+        )
+        tk.Label(
+            right_body, text="操作", bg=CARD, fg=MUTED,
+            font=(self.font_family, 9, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
+        for key_text, label in controls:
+            row = tk.Frame(right_body, bg=CARD)
+            row.pack(fill=tk.X, pady=4)
+            key = tk.Label(
+                row, text=key_text, bg=CARD_ALT, fg=TEXT,
+                font=(self.font_family, 8, "bold"), padx=8, pady=4,
+            )
+            key.pack(side=tk.LEFT)
+            tk.Label(
+                row, text=label, bg=CARD, fg=MUTED,
+                font=(self.font_family, 9),
+            ).pack(side=tk.LEFT, padx=(10, 0))
+
+        self.game_widgets[key] = {
+            "model": combo,
+            "depth": depth_var,
+            "show": show_var,
+            "depth_control": depth_control,
+        }
+        return page
+
+    def _bullet(self, parent, text: str) -> None:
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill=tk.X, pady=5)
+        dot = tk.Frame(row, bg=ACCENT, width=5, height=5)
+        dot.pack(side=tk.LEFT, padx=(0, 10), pady=6)
+        tk.Label(
+            row, text=text, bg=CARD, fg=TEXT, font=(self.font_family, 9),
+            wraplength=300, justify=tk.LEFT,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+    def _build_train_page(self) -> tk.Frame:
+        page = tk.Frame(self.content, bg=BG)
+        page.grid_columnconfigure(0, weight=3, uniform="train")
+        page.grid_columnconfigure(1, weight=2, uniform="train")
+        page.grid_rowconfigure(1, weight=1)
+
+        stats = tk.Frame(page, bg=BG)
+        stats.grid(row=0, column=0, columnspan=2, sticky="ew")
+        for column in range(4):
+            stats.grid_columnconfigure(column, weight=1)
+
+        self.train_episodes_var = tk.StringVar(value="0")
+        self.train_avg_var = tk.StringVar(value="—")
+        self.train_max_var = tk.StringVar(value="—")
+        self.train_progress_var = tk.StringVar(value="0.0%")
+        self._stat_card(stats, 0, "EPISODES", "训练局数", self.train_episodes_var)
+        self._stat_card(stats, 1, "AVG SCORE", "近期均分", self.train_avg_var)
+        self._stat_card(stats, 2, "MAX TILE", "最大方块", self.train_max_var)
+        self._stat_card(stats, 3, "PROGRESS", "进度", self.train_progress_var)
+
+        self.progress_var = tk.DoubleVar(value=0.0)
+        progress = ttk.Progressbar(
+            stats, variable=self.progress_var, maximum=100.0,
+            style="Horizontal.TProgressbar",
+        )
+        progress.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+
+        config = self._card(page)
+        config.grid(row=1, column=0, sticky="nsew", padx=(0, 10), pady=(16, 0))
+        log_card = self._card(page)
+        log_card.grid(row=1, column=1, sticky="nsew", padx=(10, 0), pady=(16, 0))
+
+        body = tk.Frame(config, bg=CARD)
+        body.pack(fill=tk.BOTH, expand=True, padx=22, pady=22)
+        tk.Label(
+            body, text="TRAINING", bg=CARD, fg=ACCENT,
+            font=(self.font_family, 8, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            body, text="训练配置", bg=CARD, fg=TEXT,
+            font=(self.font_family, 20, "bold"),
+        ).pack(anchor="w", pady=(4, 4))
+        tk.Label(
+            body, text="后台线程训练，权重常驻 C++；每 50 万局自动保存。",
+            bg=CARD, fg=MUTED, font=(self.font_family, 9),
+            wraplength=460, justify=tk.LEFT,
+        ).pack(anchor="w")
+
+        tk.Label(
+            body, text="初始模型", bg=CARD, fg=TEXT,
+            font=(self.font_family, 9, "bold"),
+        ).pack(anchor="w", pady=(18, 6))
+        model_row = tk.Frame(body, bg=CARD)
+        model_row.pack(fill=tk.X)
+        self.train_model_cb = ttk.Combobox(
+            model_row, state="readonly", font=(self.font_family, 10)
+        )
+        self.train_model_cb.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.model_combos.append(self.train_model_cb)
+        ttk.Button(
+            model_row, text="刷新", style="Ghost.TButton",
+            command=self.refresh_models,
+        ).pack(side=tk.LEFT, padx=(8, 0))
+
+        tk.Label(
+            body, text="网格结构", bg=CARD, fg=TEXT,
+            font=(self.font_family, 9, "bold"),
+        ).pack(anchor="w", pady=(16, 8))
+        self.tuple_var = tk.IntVar(value=5)
+        self.tuple_control = SegmentedControl(
+            body,
+            ((5, "5-tuple · 12 表"), (6, "6-tuple · 12 表")),
+            self.tuple_var,
+            self.font_family,
+        )
+        self.tuple_control.pack(anchor="w")
+
+        fields = tk.Frame(body, bg=CARD)
+        fields.pack(fill=tk.X, pady=(16, 0))
+        for column in range(3):
+            fields.grid_columnconfigure(column, weight=1)
+
+        self.cores_var = tk.IntVar(value=4)
+        self.total_ep_var = tk.IntVar(value=1_000_000)
+        self.batch_var = tk.IntVar(value=1_000)
+        self._field(fields, 0, "CPU 核心", self.cores_var, 1, 32, 5)
+        self._field(fields, 1, "总局数", self.total_ep_var, 1, 100_000_000, 12)
+        self._field(fields, 2, "批次局数", self.batch_var, 1, 1_000_000, 10)
+
+        self.hogwild_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            body, text="Hogwild 共享权重（省内存）", variable=self.hogwild_var,
+            style="Card.TCheckbutton",
+        ).pack(anchor="w", pady=(16, 0))
+
+        actions = tk.Frame(body, bg=CARD)
+        actions.pack(fill=tk.X, pady=(22, 0))
+        self.btn_train_start = ttk.Button(
+            actions, text="开始训练", style="Accent.TButton",
+            command=self.start_training,
+        )
+        self.btn_train_start.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.btn_train_stop = ttk.Button(
+            actions, text="停止", style="Danger.TButton",
+            command=self.stop_training, state=tk.DISABLED,
+        )
+        self.btn_train_stop.pack(side=tk.LEFT, padx=(10, 0))
+
+        log_body = tk.Frame(log_card, bg=CARD)
+        log_body.pack(fill=tk.BOTH, expand=True, padx=22, pady=22)
+        header = tk.Frame(log_body, bg=CARD)
+        header.pack(fill=tk.X)
+        tk.Label(
+            header, text="训练日志", bg=CARD, fg=TEXT,
+            font=(self.font_family, 18, "bold"),
+        ).pack(side=tk.LEFT)
+        self.train_log_status = tk.Label(
+            header, text="IDLE", bg=CARD, fg=FAINT,
+            font=(self.font_family, 8, "bold"),
+        )
+        self.train_log_status.pack(side=tk.RIGHT)
+
+        text_frame = tk.Frame(log_body, bg=CARD)
+        text_frame.pack(fill=tk.BOTH, expand=True, pady=(14, 0))
+        scrollbar = ttk.Scrollbar(
+            text_frame, orient=tk.VERTICAL, style="Vertical.TScrollbar"
+        )
+        self.log_text = tk.Text(
+            text_frame,
+            bg="#08111e",
+            fg="#cbd5e1",
+            insertbackground=TEXT,
+            selectbackground=CARD_HOVER,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            font=(self.mono_family, 9),
+            wrap="word",
+            yscrollcommand=scrollbar.set,
+        )
+        scrollbar.config(command=self.log_text.yview)
+        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        for name, color in (
+            ("info", MUTED), ("success", GREEN),
+            ("error", RED), ("accent", ACCENT),
+        ):
+            self.log_text.tag_configure(name, foreground=color)
+        self.log_text.configure(state=tk.DISABLED)
+        return page
+
+    def _stat_card(
+        self, parent, column: int, eyebrow: str, label: str, variable
+    ) -> None:
+        card = tk.Frame(
+            parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1
+        )
+        card.grid(
+            row=0, column=column, sticky="ew",
+            padx=(0 if column == 0 else 8, 0),
+        )
+        inner = tk.Frame(card, bg=CARD)
+        inner.pack(fill=tk.X, padx=16, pady=13)
+        tk.Label(
+            inner, text=eyebrow, bg=CARD, fg=ACCENT,
+            font=(self.font_family, 8, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            inner, text=label, bg=CARD, fg=MUTED,
+            font=(self.font_family, 8),
+        ).pack(anchor="w", pady=(2, 2))
+        tk.Label(
+            inner, textvariable=variable, bg=CARD, fg=TEXT,
+            font=(self.font_family, 18, "bold"),
+        ).pack(anchor="w")
+
+    def _field(
+        self, parent, column: int, label: str, variable,
+        minimum: int, maximum: int, width: int,
+    ) -> None:
+        box = tk.Frame(parent, bg=CARD)
+        box.grid(row=0, column=column, sticky="ew", padx=(0 if column == 0 else 10, 0))
+        tk.Label(
+            box, text=label, bg=CARD, fg=MUTED,
+            font=(self.font_family, 8),
+        ).pack(anchor="w", pady=(0, 4))
+        ttk.Spinbox(
+            box, from_=minimum, to=maximum, textvariable=variable,
+            width=width, font=(self.font_family, 10),
+        ).pack(fill=tk.X)
+
+    # ------------------------------------------------------------------
+    # Navigation and shared actions
+    # ------------------------------------------------------------------
+    def show_page(self, key: str) -> None:
+        if key not in self.pages:
+            return
+        for page in self.pages.values():
+            page.pack_forget()
+        self.pages[key].pack(fill=tk.BOTH, expand=True)
+        self.current_page = key
+        title, subtitle = PAGES[key]
+        self.page_title_var.set(title)
+        self.page_subtitle_var.set(subtitle)
+        for name, (bar, button) in self.nav_items.items():
+            active = name == key
+            bar.configure(bg=ACCENT if active else SIDEBAR)
+            button.configure(
+                bg=CARD if active else SIDEBAR,
+                fg=TEXT if active else MUTED,
+                activebackground=CARD,
+                activeforeground=TEXT,
+            )
+
+    def _hover_nav(self, key: str, entering: bool) -> None:
+        if key == self.current_page:
+            return
+        bar, button = self.nav_items[key]
+        button.configure(
+            bg=CARD if entering else SIDEBAR,
+            fg=TEXT if entering else MUTED,
+        )
+
+    def refresh_models(self) -> None:
+        os.makedirs("models", exist_ok=True)
+        files = model_io.list_models("models")
+        values = files if files else ["没有找到模型"]
+        for combo in self.model_combos:
             current = combo.get()
-            combo["values"] = files if files else ["没有找到模型"]
+            combo["values"] = values
             if current in files:
                 combo.set(current)
             else:
                 combo.current(0)
+        self.sidebar_model_var.set(f"models/  ·  {len(files)} 个模型")
 
-    def setup_game_tab(self, tab, mode):
-        tk.Label(tab, text="选择模型:", font=("Microsoft YaHei", 10)).pack(pady=10)
-        cb = ttk.Combobox(tab, width=40, state="readonly")
-        cb.pack()
-
-        tk.Label(tab, text="思考深度 (1=极快, 2=默认, 3=更强, 4/5=更深):").pack(pady=10)
-        depth_var = tk.IntVar(value=2)
-        for depth, label in (
-            (1, "1 极快"),
-            (2, "2 默认"),
-            (3, "3 更强"),
-            (4, "4 深层（置换表）"),
-            (5, "5 最慢（置换表）"),
-        ):
-            ttk.Radiobutton(
-                tab, text=label, variable=depth_var, value=depth
-            ).pack()
-
-        if mode == "human":
-            tk.Label(
-                tab, text="方向键 / WASD 移动，H 开关提示，R 重开",
-                fg="gray",
-            ).pack(pady=5)
-
-        show_op_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(
-            tab,
-            text="显示 AI 提示" if mode == "human" else "显示 AI 最新操作",
-            variable=show_op_var,
-        ).pack(pady=10)
-
-        btn = tk.Button(
-            tab, text="启动", width=20, bg="#e0f7fa",
-            command=lambda: self.start_game(
-                mode, cb.get(), depth_var.get(), show_op_var.get()
-            ),
-        )
-        btn.pack(pady=20)
-        return cb
-
-    def setup_auto_tab(self):
-        self.auto_model_cb = self.setup_game_tab(self.tab_auto, "auto")
-
-    def setup_human_tab(self):
-        self.human_model_cb = self.setup_game_tab(self.tab_human, "human")
-
-    def setup_fill_tab(self):
-        self.fill_model_cb = self.setup_game_tab(self.tab_fill, "fill")
-
-    def setup_train_tab(self):
-        frame = tk.Frame(self.tab_train)
-        frame.pack(pady=10, fill=tk.X, padx=20)
-
-        r1 = tk.Frame(frame)
-        r1.pack(fill=tk.X, pady=5)
-        tk.Label(r1, text="初始模型:", width=12).pack(side=tk.LEFT)
-        self.train_model_cb = ttk.Combobox(r1, state="readonly")
-        self.train_model_cb.pack(side=tk.LEFT, expand=True, fill=tk.X)
-        tk.Button(r1, text="刷新", command=self.refresh_models).pack(side=tk.LEFT, padx=5)
-
-        r2 = tk.Frame(frame)
-        r2.pack(fill=tk.X, pady=5)
-        tk.Label(r2, text="网格结构:", width=12).pack(side=tk.LEFT)
-        self.tuple_var = tk.StringVar(value="5-tuple")
-        ttk.Combobox(
-            r2, textvariable=self.tuple_var, values=["5-tuple", "6-tuple"],
-            state="readonly", width=10,
-        ).pack(side=tk.LEFT)
-
-        tk.Label(r2, text="CPU核心数:").pack(side=tk.LEFT, padx=(20, 0))
-        self.cores_var = tk.IntVar(value=4)
-        tk.Spinbox(r2, from_=1, to=32, textvariable=self.cores_var, width=5).pack(side=tk.LEFT)
-
-        r3 = tk.Frame(frame)
-        r3.pack(fill=tk.X, pady=5)
-        tk.Label(r3, text="总局数:", width=12).pack(side=tk.LEFT)
-        self.total_ep_var = tk.IntVar(value=1_000_000)
-        tk.Entry(r3, textvariable=self.total_ep_var, width=15).pack(side=tk.LEFT)
-
-        tk.Label(r3, text="日志提交局数(批次):").pack(side=tk.LEFT, padx=(20, 0))
-        self.batch_var = tk.IntVar(value=1000)
-        tk.Entry(r3, textvariable=self.batch_var, width=10).pack(side=tk.LEFT)
-
-        r4 = tk.Frame(frame)
-        r4.pack(fill=tk.X, pady=5)
-        tk.Label(
-            r4, text="后台多线程运算已默认开启，可在下方实时查看日志。", fg="gray"
-        ).pack(side=tk.LEFT)
-        self.hogwild_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(
-            r4, text="Hogwild 共享权重（省内存）", variable=self.hogwild_var
-        ).pack(side=tk.LEFT, padx=(20, 0))
-
-        self.train_stats_var = tk.StringVar(
-            value="当前局数: 0 | 均数: 0 | 最大方块众数: 0"
-        )
-        tk.Label(
-            self.tab_train, textvariable=self.train_stats_var,
-            font=("Microsoft YaHei", 12, "bold"), fg="blue",
-        ).pack(pady=10)
-
-        self.log_text = scrolledtext.ScrolledText(
-            self.tab_train, height=15, state="disabled"
-        )
-        self.log_text.pack(fill=tk.BOTH, expand=True, padx=20, pady=5)
-
-        self.btn_train_start = tk.Button(
-            self.tab_train, text="开始训练", bg="#c8e6c9", width=20,
-            command=self.start_training,
-        )
-        self.btn_train_start.pack(pady=10)
-
-    def start_game(self, mode, model, depth, show_op):
+    def start_game(self, mode: str, model: str, depth: int, show_op: bool) -> None:
         if not model or "没有找到" in model:
-            return messagebox.showwarning("警告", "请先选择模型！")
+            messagebox.showwarning("警告", "请先选择模型！")
+            return
         self.root.withdraw()
-        run_game(mode, model, depth, show_op, self.root)
-        self.root.deiconify()
+        try:
+            run_game(mode, model, depth, show_op, self.root)
+        finally:
+            self.root.deiconify()
 
-    # ==========================================
-    # 训练线程逻辑
-    # ==========================================
-    def _post_ui(self, func, *args):
-        """后台线程通过队列更新 Tkinter，避免跨线程直接操作控件。"""
+    def _set_status(self, text: str, color: str) -> None:
+        self.status_text.configure(text=text)
+        self.status_dot.configure(fg=color)
+
+    # ------------------------------------------------------------------
+    # Training thread
+    # ------------------------------------------------------------------
+    def _post_ui(self, func, *args) -> None:
         self._ui_queue.put((func, args))
 
-    def _poll_ui_queue(self):
+    def _poll_ui_queue(self) -> None:
         try:
             while True:
                 func, args = self._ui_queue.get_nowait()
@@ -402,62 +893,89 @@ class MainApp:
             pass
         self.root.after(100, self._poll_ui_queue)
 
-    def log(self, msg):
-        self.log_text.config(state="normal")
-        self.log_text.insert(tk.END, msg + "\n")
+    def log(self, msg: str, tag: str | None = None) -> None:
+        self.log_text.configure(state=tk.NORMAL)
+        self.log_text.insert(tk.END, msg + "\n", tag or ())
         self.log_text.see(tk.END)
-        self.log_text.config(state="disabled")
+        self.log_text.configure(state=tk.DISABLED)
 
-    def start_training(self):
+    def start_training(self) -> None:
         if self.is_training:
             messagebox.showinfo("提示", "训练正在进行中！")
             return
 
         model_path = self.train_model_cb.get()
         is_new = ("没有找到" in model_path) or not model_path
-
-        tuple_type = 5 if "5" in self.tuple_var.get() else 6
-        cores = self.cores_var.get()
-        total_eps = self.total_ep_var.get()
-        batch_size = self.batch_var.get()
+        tuple_type = int(self.tuple_var.get())
+        try:
+            cores = int(self.cores_var.get())
+            total_eps = int(self.total_ep_var.get())
+            batch_size = int(self.batch_var.get())
+        except (ValueError, tk.TclError):
+            messagebox.showerror("错误", "训练参数必须是整数")
+            return
 
         if total_eps <= 0 or cores <= 0:
-            return messagebox.showerror("错误", "参数不合法")
+            messagebox.showerror("错误", "参数不合法")
+            return
         if batch_size < cores:
-            return messagebox.showerror(
-                "错误", "批次局数必须 >= CPU 核心数"
-            )
+            messagebox.showerror("错误", "批次局数必须 >= CPU 核心数")
+            return
 
         self.is_training = True
-        self.btn_train_start.config(text="训练中...", state=tk.DISABLED)
-        self.log_text.delete(1.0, tk.END)
-        self.log("正在初始化 C++ 引擎...")
+        self.stop_event.clear()
+        self.btn_train_start.configure(text="训练中...", state=tk.DISABLED)
+        self.btn_train_stop.configure(state=tk.NORMAL)
+        self.train_log_status.configure(text="RUNNING", fg=GOLD)
+        self._set_status("训练中", GOLD)
+        self.progress_var.set(0.0)
+        self.train_episodes_var.set("0")
+        self.train_avg_var.set("—")
+        self.train_max_var.set("—")
+        self.train_progress_var.set("0.0%")
+        self.log_text.configure(state=tk.NORMAL)
+        self.log_text.delete("1.0", tk.END)
+        self.log_text.configure(state=tk.DISABLED)
+        self.log("正在初始化 C++ 引擎...", "info")
 
-        self.train_thread = threading.Thread(
+        threading.Thread(
             target=self.run_training,
-            args=(is_new, tuple_type, cores, total_eps, batch_size, self.hogwild_var.get()),
+            args=(
+                is_new, model_path, tuple_type, cores,
+                total_eps, batch_size, self.hogwild_var.get(),
+            ),
             daemon=True,
-        )
-        self.train_thread.start()
+        ).start()
 
-    def run_training(self, is_new, tuple_type, cores, total_eps, batch_size, hogwild):
-        self.checkpointer = model_io.AsyncCheckpointer()
+    def stop_training(self) -> None:
+        if not self.is_training:
+            return
+        self.stop_event.set()
+        self.btn_train_stop.configure(state=tk.DISABLED)
+        self.log("收到停止请求，当前批次结束后保存...", "accent")
+
+    def run_training(
+        self, is_new: bool, model_path: str, tuple_type: int,
+        cores: int, total_eps: int, batch_size: int, hogwild: bool,
+    ) -> None:
+        checkpointer = model_io.AsyncCheckpointer()
         try:
             alpha = 0.001
-
             if is_new:
-                self._post_ui(self.log, f"开启新训练 ({tuple_type}-tuple)...")
                 patterns = patterns_for(tuple_type)
                 trainer = core.Trainer(tuple_type)
+                self._post_ui(
+                    self.log, f"开启新训练 ({tuple_type}-tuple)...", "accent"
+                )
             else:
-                path = self.train_model_cb.get()
-                self._post_ui(self.log, f"加载历史模型: {path} ...")
-                weights_np, file_tuple_len, patterns = model_io.load_model(path)
+                self._post_ui(self.log, f"加载历史模型: {model_path} ...", "info")
+                weights_np, file_tuple_len, patterns = model_io.load_model(model_path)
                 if file_tuple_len != tuple_type:
                     self._post_ui(
                         self.log,
                         f"【错误】模型是 {file_tuple_len}-tuple，"
                         f"与所选的 {tuple_type}-tuple 不匹配！",
+                        "error",
                     )
                     return
                 trainer = core.Trainer(tuple_type)
@@ -469,6 +987,7 @@ class MainApp:
                 self._post_ui(
                     self.log,
                     f"【错误】权重表尺寸不匹配：实际 {actual}，期望 {expected}",
+                    "error",
                 )
                 return
 
@@ -478,13 +997,17 @@ class MainApp:
             recent_max_tiles = []
             per_thread = max(1, batch_size // cores)
             train_fn = trainer.train_hogwild if hogwild else trainer.train
-            self._post_ui(self.log, f"权重同步: {'hogwild' if hogwild else 'local'}")
+            self._post_ui(
+                self.log,
+                f"权重同步: {'hogwild' if hogwild else 'local'}  ·  "
+                f"{cores} 线程  ·  每线程 {per_thread} 局/批",
+                "info",
+            )
 
-            while total_done < total_eps:
+            while total_done < total_eps and not self.stop_event.is_set():
                 scores, max_tiles = train_fn(
                     per_thread, alpha, 0.05, 0.25, cores
                 )
-
                 recent_scores.extend(scores)
                 recent_max_tiles.extend(max_tiles)
                 total_done += len(scores)
@@ -501,7 +1024,10 @@ class MainApp:
                 else:
                     real_max_tile = 0
 
-                self._post_ui(self.update_stats, total_done, avg_score, real_max_tile)
+                self._post_ui(
+                    self.update_stats, total_done, avg_score,
+                    real_max_tile, total_eps,
+                )
                 self._post_ui(
                     self.log,
                     f"局数: {total_done:7d} | 均分: {avg_score:7.1f} | "
@@ -510,50 +1036,73 @@ class MainApp:
 
                 if total_done - last_save >= 500_000:
                     save_path = f"models/model_{tuple_type}tuple_ep{total_done}.npz"
-                    weights = trainer.get_weights_np()
-                    self.checkpointer.submit(
-                        weights,
+                    checkpointer.submit(
+                        trainer.get_weights_np(),
                         (save_path, model_io.DEFAULT_MODEL),
                         tuple_type,
                         patterns,
                     )
-                    self._post_ui(self.log, f"--> 后台保存至: {save_path}")
+                    self._post_ui(self.log, f"--> 后台保存至: {save_path}", "info")
                     last_save = total_done
 
-            final_path = f"models/model_{tuple_type}tuple_final.npz"
-            weights = trainer.get_weights_np()
-            self.checkpointer.submit(
-                weights,
+            stopped = self.stop_event.is_set()
+            suffix = "interrupted" if stopped else "final"
+            final_path = f"models/model_{tuple_type}tuple_{suffix}.npz"
+            checkpointer.submit(
+                trainer.get_weights_np(),
                 (final_path, model_io.DEFAULT_MODEL),
                 tuple_type,
                 patterns,
             )
-            self.checkpointer.wait()
+            checkpointer.wait()
             self._post_ui(
                 self.log,
-                f"训练完成！模型已保存: {final_path} 和 {model_io.DEFAULT_MODEL}",
+                f"训练{'已停止' if stopped else '完成'}！"
+                f"模型已保存: {final_path} 和 {model_io.DEFAULT_MODEL}",
+                "success",
             )
             self._post_ui(self.refresh_models)
 
-        except Exception as e:
-            self._post_ui(self.log, f"【训练异常】: {e}")
+        except Exception as exc:
+            self._post_ui(self.log, f"【训练异常】: {exc}", "error")
         finally:
             try:
-                self.checkpointer.close()
+                checkpointer.close()
             finally:
                 self._post_ui(self.stop_train_ui)
 
-    def update_stats(self, eps, avg, max_val):
-        self.train_stats_var.set(
-            f"当前局数: {eps} | 均分: {avg:.1f} | 最大数众数: {max_val}"
-        )
+    def update_stats(
+        self, eps: int, avg: float, max_val: int, total_eps: int
+    ) -> None:
+        self.train_episodes_var.set(f"{eps:,}")
+        self.train_avg_var.set(f"{avg:,.1f}")
+        self.train_max_var.set(f"{max_val:,}" if max_val else "—")
+        progress = min(100.0, eps / max(1, total_eps) * 100.0)
+        self.train_progress_var.set(f"{progress:.1f}%")
+        self.progress_var.set(progress)
 
-    def stop_train_ui(self):
+    def stop_train_ui(self) -> None:
         self.is_training = False
-        self.btn_train_start.config(text="开始训练", state=tk.NORMAL)
+        self.btn_train_start.configure(text="开始训练", state=tk.NORMAL)
+        self.btn_train_stop.configure(state=tk.DISABLED)
+        self.train_log_status.configure(text="IDLE", fg=FAINT)
+        self._set_status("就绪", GREEN)
+
+    def _on_close(self) -> None:
+        if self.is_training:
+            if not messagebox.askyesno(
+                "退出", "训练仍在进行，确定停止并退出吗？"
+            ):
+                return
+            self.stop_event.set()
+        self.root.destroy()
+
+
+def main() -> None:
+    root = tk.Tk()
+    MainApp(root)
+    root.mainloop()
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    app = MainApp(root)
-    root.mainloop()
+    main()

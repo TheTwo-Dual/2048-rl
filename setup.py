@@ -22,7 +22,7 @@ ext_modules = [
 
 setup(
     name="core",
-    version="1.1.0",
+    version="2.0.1.0",
     ext_modules=ext_modules,
     cmdclass={"build_ext": build_ext},
 )

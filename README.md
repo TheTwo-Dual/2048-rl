@@ -6,10 +6,10 @@
 - **搜索**：C++ Expectimax，深度 1-5，可用于自动游玩和人类提示。
 - **评测**：C++ 并行自我对弈，输出平均分、最大方块分布和达成率。
 - **网络**：12 个 n-tuple 查表（8 个 5/6-tuple + 4 个 2x2 4-tuple）。
-- **界面**：Tkinter 控制台 + Pygame 棋盘。
+- **界面 2.0**：深色侧边栏 + 卡片布局，Pygame 棋盘带分数、遮罩和瓷砖动画。
 - **工程**：Hogwild 共享权重训练、异步 checkpoint、原子替换写盘。
 
-当前版本：`v1.0.2.7`
+当前版本：`v2.0.1.0`
 
 ---
 
@@ -20,6 +20,7 @@
 - [环境与编译](#环境与编译)
 - [训练](#训练)
 - [游玩](#游玩)
+- [界面 2.0](#界面-20)
 - [模型评测](#模型评测)
 - [算法](#算法)
 - [性能](#性能)
@@ -47,6 +48,9 @@ python setup.py build_ext --inplace
 # 从零开始训练 5-tuple（4 线程，20 万局）
 python train_cpp.py --tuple 5 --threads 4 --episodes 200000
 
+# 启动图形控制台
+python main.py
+
 # 训练完成后观看 AI
 python play_visual.py
 
@@ -66,7 +70,9 @@ Windows 下也可以直接双击 `开始训练.bat` 和 `观看AI.bat`。这两�
 2048-rl/
 ├── core.cpp              C++ n-tuple 网络、OpenMP 训练、Expectimax 搜索、Pybind11 绑定
 ├── train_cpp.py          命令行训练入口（新建 / 接续训练）
-├── main.py               Tkinter 控制台 + Pygame 游玩 / 训练
+├── main.py               Tkinter 控制台（侧边栏 + 卡片布局）
+├── game_ui.py            Pygame 2.0 游戏窗口（统计、遮罩、瓷砖动画）
+├── theme.py              共享配色、字体候选与版本号
 ├── play_visual.py        一键自动游玩入口
 ├── eval_cpp.py           模型强度评测 CLI（并行自我对弈）
 ├── engine.py             纯 Python 棋盘引擎（不可变 Board、滑动合并、计分）
@@ -206,6 +212,19 @@ python play_visual.py models/model_6tuple_final.npz 5
 - `2`：默认，预判一层新方块；
 - `3`：更强，速度仍然很快；
 - `4` / `5`：启用置换表的深层搜索，适合追求更强棋力；`5` 明显更慢。
+
+---
+
+## 界面 2.0
+
+`v2.0.1.0` 重做了控制台和游戏窗口：
+
+- 深色侧边栏 + 卡片布局，四个工作区：自动游玩、人类游玩、手动填充、模型训练。
+- 游戏窗口显示分数、最佳分、最大方块、步数、当前 `p4` 和模式标签。
+- 瓷砖带出现/合并弹入动画；高价值方块使用独立配色。
+- 暂停和终局使用半透明遮罩，可直接点击 `RESUME` / `NEW GAME`。
+- 训练页增加统计卡、进度条、彩色日志和“停止”按钮。
+- 控制台快捷键：`Ctrl+1` 到 `Ctrl+4` 切换页面，`F5` 刷新模型。
 
 ---
 
@@ -444,6 +463,7 @@ pip install numpy pybind11 setuptools pygame
 
 | 版本 | 内容 |
 |---|---|
+| `v2.0.1.0` | 界面 2.0：深色控制台、卡片布局、游戏统计与遮罩 |
 | `v1.0.2.7` | 模型强度评测 CLI；C++ 并行自我对弈 |
 | `v1.0.2.6` | C++ Expectimax 置换表；开放深度 4/5 |
 | `v1.0.2.5` | checkpoint 原子写入；README 重写 |
