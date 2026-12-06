@@ -4,11 +4,12 @@
 
 - **训练**：C++17 + OpenMP，多线程自我对弈，权重常驻 C++。
 - **搜索**：C++ Expectimax，深度 1-5，可用于自动游玩和人类提示。
+- **评测**：C++ 并行自我对弈，输出平均分、最大方块分布和达成率。
 - **网络**：12 个 n-tuple 查表（8 个 5/6-tuple + 4 个 2x2 4-tuple）。
 - **界面**：Tkinter 控制台 + Pygame 棋盘。
 - **工程**：Hogwild 共享权重训练、异步 checkpoint、原子替换写盘。
 
-当前版本：`v1.0.2.6`
+当前版本：`v1.0.2.7`
 
 ---
 
@@ -19,6 +20,7 @@
 - [环境与编译](#环境与编译)
 - [训练](#训练)
 - [游玩](#游玩)
+- [模型评测](#模型评测)
 - [算法](#算法)
 - [性能](#性能)
 - [模型格式](#模型格式)
@@ -47,6 +49,9 @@ python train_cpp.py --tuple 5 --threads 4 --episodes 200000
 
 # 训练完成后观看 AI
 python play_visual.py
+
+# 评测模型强度
+python eval_cpp.py --games 100
 ```
 
 Windows 下也可以直接双击 `开始训练.bat` 和 `观看AI.bat`。这两个脚本默认使用 `.venv\Scripts\python.exe`，所以请把虚拟环境建在 `.venv`。
@@ -63,6 +68,7 @@ Windows 下也可以直接双击 `开始训练.bat` 和 `观看AI.bat`。这两�
 ├── train_cpp.py          命令行训练入口（新建 / 接续训练）
 ├── main.py               Tkinter 控制台 + Pygame 游玩 / 训练
 ├── play_visual.py        一键自动游玩入口
+├── eval_cpp.py           模型强度评测 CLI（并行自我对弈）
 ├── engine.py             纯 Python 棋盘引擎（不可变 Board、滑动合并、计分）
 ├── spawn.py              新方块生成策略（随机 / 指定 / 回放）
 ├── value.py              Python n-tuple 网络（Numba 可选）
@@ -203,6 +209,39 @@ python play_visual.py models/model_6tuple_final.npz 5
 
 ---
 
+## 模型评测
+
+`eval_cpp.py` 用 C++ 并行自我对弈评测模型。每局从两个 `2` 开始，按指定 `p4` 生成新方块，每步用 Expectimax 选择最佳动作。
+
+```bash
+python eval_cpp.py
+python eval_cpp.py --model models/model_5tuple_ep100000.npz --games 200
+python eval_cpp.py --p4 0.05,0.1,0.25 --depth 3 --threads 8
+python eval_cpp.py --json > eval.json
+```
+
+参数：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--model` | 最新模型 | 模型路径；省略时优先 `models/latest.npz` |
+| `--games` | `100` | 每个 `p4` 评测的局数 |
+| `--p4` | `0.1` | 生成 `4` 的概率；逗号分隔可一次评测多个值 |
+| `--depth` | `2` | Expectimax 深度 `1-5` |
+| `--threads` | 最多 4 | 并行评测线程数 |
+| `--seed` | `0` | 随机种子；相同参数结果可复现 |
+| `--json` | 关闭 | 输出 JSON，便于脚本比较多个模型 |
+
+输出包括：
+
+- 平均分、标准差、中位数、P10 / P90、最高分；
+- 平均最大方块、最大方块分布；
+- 512 / 1024 / 2048 / 4096 / 8192 等方块的达成率。
+
+比较多个模型时，建议固定 `--games`、`--p4`、`--depth` 和 `--seed`。局数越多，均值越稳定。
+
+---
+
 ## 算法
 
 ### Afterstate TD(0)
@@ -315,7 +354,7 @@ C++ 搜索在 `depth >= 4` 时启用精确置换表，以 `(棋盘, 剩余深度
 python -m unittest discover -s tests -v
 ```
 
-当前 **18 个测试**，覆盖：
+当前 **19 个测试**，覆盖：
 
 - 滑动合并、四个方向移动、计分；
 - 模型保存 / 加载 / 旧格式迁移；
@@ -323,6 +362,7 @@ python -m unittest discover -s tests -v
 - 异步 checkpoint；
 - C++ / Python pattern 一致性；
 - C++ / Python 移动与深度 1-5 搜索一致性；
+- C++ 并行模型评测的返回值、方块合法性和多线程确定性；
 - `Trainer` 接续训练、Hogwild、单线程一致性。
 
 如果没有编译 `core` 扩展，依赖 C++ 的测试会自动跳过；先运行：
@@ -395,6 +435,7 @@ pip install numpy pybind11 setuptools pygame
 - 6-tuple 每张表 `16^6 = 16,777,216` 个 `float32`，内存占用明显高于 5-tuple。
 - 合成出 65536 及以上方块时，查表会把 `log2 > 15` 按 15 处理；计分仍然正确。
 - 训练是 CPU 自我对弈，不依赖 GPU。
+- 评测结果受随机性影响；比较模型时固定 `--seed` 并增加 `--games`。
 - `models/` 不进入版本控制，仓库不提供预训练权重。
 
 ---
@@ -403,6 +444,7 @@ pip install numpy pybind11 setuptools pygame
 
 | 版本 | 内容 |
 |---|---|
+| `v1.0.2.7` | 模型强度评测 CLI；C++ 并行自我对弈 |
 | `v1.0.2.6` | C++ Expectimax 置换表；开放深度 4/5 |
 | `v1.0.2.5` | checkpoint 原子写入；README 重写 |
 | `v1.0.2.4` | checkpoint 异步保存，训练不再被 `savez_compressed` 阻塞 |

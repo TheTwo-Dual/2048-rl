@@ -747,6 +747,13 @@ public:
 
         const int* g = grid.data();
         py::gil_scoped_release release;
+        return best_move_raw(g, depth);
+    }
+
+    std::pair<int, float> best_move_raw(const int* g, int depth) const {
+        if (depth < 1) {
+            throw std::invalid_argument("depth must be >= 1");
+        }
         SearchTable table;
         SearchTable* tt = nullptr;
         if (depth >= 4) {
@@ -846,9 +853,119 @@ private:
     }
 };
 
+std::pair<int, int> evaluate_episode(
+    const Searcher& searcher,
+    float p4,
+    int depth,
+    std::mt19937& rng)
+{
+    std::uniform_int_distribution<int> pos_dist(0, 15);
+    std::uniform_real_distribution<float> rand_01(0.0f, 1.0f);
+
+    int grid[16] = {0};
+    for (int i = 0; i < 2; ++i) {
+        int p = pos_dist(rng);
+        while (grid[p] != 0) p = pos_dist(rng);
+        grid[p] = 1;
+    }
+
+    int score = 0;
+    int after[16], next_grid[16];
+    while (true) {
+        auto [best_dir, best_val] = searcher.best_move_raw(grid, depth);
+        (void)best_val;
+        if (best_dir < 0) break;
+
+        int reward = 0;
+        if (!move_grid(grid, best_dir, after, reward)) break;
+        score += reward;
+
+        int empty[16];
+        int n_empty = 0;
+        for (int i = 0; i < 16; ++i) {
+            if (after[i] == 0) empty[n_empty++] = i;
+        }
+        if (n_empty == 0) break;
+
+        std::uniform_int_distribution<int> empty_dist(0, n_empty - 1);
+        std::memcpy(next_grid, after, sizeof(next_grid));
+        next_grid[empty[empty_dist(rng)]] = (rand_01(rng) < p4) ? 2 : 1;
+        std::memcpy(grid, next_grid, sizeof(grid));
+    }
+
+    int max_tile_log2 = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (grid[i] > max_tile_log2) max_tile_log2 = grid[i];
+    }
+    return {score, 1 << max_tile_log2};
+}
+
+std::tuple<std::vector<std::vector<int>>, std::vector<std::vector<int>>>
+evaluate_model(
+    py::list arrays,
+    int tuple_len,
+    std::vector<float> p4_values,
+    int games,
+    int depth,
+    int threads,
+    int seed)
+{
+    if (tuple_len != 5 && tuple_len != 6) {
+        throw std::invalid_argument("tuple_len must be 5 or 6");
+    }
+    if (p4_values.empty()) {
+        throw std::invalid_argument("p4_values must not be empty");
+    }
+    if (games < 1) {
+        throw std::invalid_argument("games must be >= 1");
+    }
+    if (depth < 1) {
+        throw std::invalid_argument("depth must be >= 1");
+    }
+    if (threads < 1) {
+        throw std::invalid_argument("threads must be >= 1");
+    }
+    for (float p4 : p4_values) {
+        if (!(0.0f <= p4 && p4 <= 1.0f)) {
+            throw std::invalid_argument("p4 must be in [0, 1]");
+        }
+    }
+
+    Searcher searcher(tuple_len);
+    searcher.set_weights_np(arrays);
+
+    std::vector<std::vector<int>> scores(p4_values.size(), std::vector<int>(games));
+    std::vector<std::vector<int>> max_tiles(p4_values.size(), std::vector<int>(games));
+
+    py::gil_scoped_release release;
+    for (size_t pi = 0; pi < p4_values.size(); ++pi) {
+        const float p4 = p4_values[pi];
+        #pragma omp parallel for schedule(dynamic) num_threads(threads)
+        for (int game = 0; game < games; ++game) {
+            std::seed_seq seq{
+                static_cast<uint32_t>(seed),
+                static_cast<uint32_t>(pi),
+                static_cast<uint32_t>(game)
+            };
+            std::mt19937 rng(seq);
+            auto result = evaluate_episode(searcher, p4, depth, rng);
+            scores[pi][game] = result.first;
+            max_tiles[pi][game] = result.second;
+        }
+    }
+    return {scores, max_tiles};
+}
+
 PYBIND11_MODULE(core, m) {
     m.def("train_parallel", &train_parallel, py::call_guard<py::gil_scoped_release>(), "Parallel train");
     m.def("move", &move_grid_py, py::arg("grid"), py::arg("direction"), "Apply one move");
+    m.def(
+        "evaluate_model", &evaluate_model,
+        py::arg("weights"), py::arg("tuple_len"), py::arg("p4_values"),
+        py::arg("games") = 100, py::arg("depth") = 2,
+        py::arg("threads") = 1, py::arg("seed") = 0,
+        "Evaluate a model with greedy Expectimax self-play; returns (scores, max_tiles)"
+    );
     m.def("get_empty_network", &get_empty_network, "Get empty network");
     m.def("init_powers", &init_powers, "Init powers and sizes");
     m.def("get_patterns", &get_patterns, "Get patterns for a tuple length");

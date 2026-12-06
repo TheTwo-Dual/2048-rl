@@ -255,6 +255,25 @@ class CoreTests(unittest.TestCase):
         ])
         self.assertEqual(searcher.best_move(board, 2), (None, -float("inf")))
 
+    def test_evaluate_model(self):
+        weights = core.Trainer(5).get_weights_np()
+        scores, max_tiles = core.evaluate_model(
+            weights, 5, [0.1, 0.25], games=2, depth=1, threads=2, seed=0
+        )
+        self.assertEqual(len(scores), 2)
+        self.assertEqual([len(row) for row in scores], [2, 2])
+        self.assertTrue(all(score >= 0 for row in scores for score in row))
+        for row in max_tiles:
+            for tile in row:
+                self.assertGreaterEqual(tile, 2)
+                self.assertEqual(tile & (tile - 1), 0)
+
+        single_scores, single_tiles = core.evaluate_model(
+            weights, 5, [0.1, 0.25], games=2, depth=1, threads=1, seed=0
+        )
+        self.assertEqual(scores, single_scores)
+        self.assertEqual(max_tiles, single_tiles)
+
     def test_hogwild_trains(self):
         trainer = core.Trainer(5)
         scores, max_tiles = trainer.train_hogwild(1, 0.001, 0.05, 0.25, 2)
