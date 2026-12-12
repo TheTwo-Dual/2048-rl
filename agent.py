@@ -1,6 +1,7 @@
 """Agent —— 封装决策逻辑，支持 Expectimax 深度搜索。"""
 
-from engine import Board, DIRECTIONS
+from config import is_standard_patterns
+from engine import DIRECTIONS, Board
 from value import NTupleNetwork
 
 try:
@@ -15,6 +16,11 @@ class Searcher:
     def __init__(self, net: NTupleNetwork):
         if core is None or not hasattr(core, "Searcher"):
             raise RuntimeError("core.Searcher 不可用，请重新编译扩展")
+        if not is_standard_patterns(net.patterns, net.tuple_len):
+            raise RuntimeError(
+                "C++ 搜索器只支持 config.py 中的标准 patterns；"
+                "自定义 patterns 请使用 Python 回退搜索"
+            )
         self._impl = core.Searcher(net.tuple_len)
         self._impl.set_weights_np(net.weights)
 
@@ -31,6 +37,8 @@ def get_best_move(board: Board, net: NTupleNetwork, depth: int = 2) -> tuple[str
       2 = 预判一步，考虑新方块出现的概率（Expectimax）
       3+ = 更深搜索；C++ 实现在 depth >= 4 时启用置换表
     """
+    if depth < 1:
+        raise ValueError("depth must be >= 1")
     best_dir = None
     best_val = -float("inf")
 

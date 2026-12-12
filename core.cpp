@@ -14,6 +14,7 @@
 #include <utility>
 #include <cstring>
 #include <cstdint>
+#include <atomic>
 #include <limits>
 #include <unordered_map>
 #include <omp.h>
@@ -365,11 +366,11 @@ std::pair<int, int> play_episode_impl(NtupleNet& net, float alpha, float p4, std
         for (int k = 0; k < 16; ++k) grid[k] = next_grid[k];
     }
 
-    int max_tile = 0;
+    int max_tile_log2 = 0;
     for (int i = 0; i < 16; ++i) {
-        if (grid[i] > max_tile) max_tile = grid[i];
+        if (grid[i] > max_tile_log2) max_tile_log2 = grid[i];
     }
-    return {score, max_tile};
+    return {score, 1 << max_tile_log2};
 }
 
 std::pair<int, int> play_episode(NtupleNet& net, float alpha, float p4, std::mt19937& rng) {
@@ -397,6 +398,17 @@ std::pair<std::vector<int>, std::vector<int>> flatten_thread_results(
     return {std::move(flat_scores), std::move(flat_max)};
 }
 
+std::mt19937 make_thread_rng(uint64_t seed, uint64_t batch, int tid) {
+    std::seed_seq seq{
+        static_cast<uint32_t>(seed),
+        static_cast<uint32_t>(seed >> 32),
+        static_cast<uint32_t>(batch),
+        static_cast<uint32_t>(batch >> 32),
+        static_cast<uint32_t>(tid)
+    };
+    return std::mt19937(seq);
+}
+
 std::pair<std::vector<int>, std::vector<int>> train_inplace(
     std::vector<std::vector<float>>& global_weights,
     int tuple_len,
@@ -404,7 +416,9 @@ std::pair<std::vector<int>, std::vector<int>> train_inplace(
     float alpha,
     float p4_min,
     float p4_max,
-    int num_threads)
+    int num_threads,
+    uint64_t seed = 0,
+    uint64_t batch = 0)
 {
     if (num_threads < 1) throw std::invalid_argument("num_threads must be >= 1");
     if (episodes_per_thread < 0) throw std::invalid_argument("episodes_per_thread must be >= 0");
@@ -439,12 +453,16 @@ std::pair<std::vector<int>, std::vector<int>> train_inplace(
 
     std::vector<std::vector<int>> thread_scores(num_threads);
     std::vector<std::vector<int>> thread_max_tiles(num_threads);
+    int active_threads = 1;
 
     #pragma omp parallel num_threads(num_threads)
     {
         int tid = omp_get_thread_num();
+        #pragma omp single
+        active_threads = omp_get_num_threads();
+
         NtupleNet& local_net = local_nets[tid];
-        std::mt19937 rng(42 + tid * 1000);
+        std::mt19937 rng = make_thread_rng(seed, batch, tid);
         std::uniform_real_distribution<float> p4_dist(p4_min, p4_max);
 
         for (int ep = 0; ep < episodes_per_thread; ++ep) {
@@ -454,14 +472,16 @@ std::pair<std::vector<int>, std::vector<int>> train_inplace(
         }
     }
 
-    const float inv = 1.0f / static_cast<float>(num_threads);
+    thread_scores.resize(active_threads);
+    thread_max_tiles.resize(active_threads);
+    const float inv = 1.0f / static_cast<float>(active_threads);
     #pragma omp parallel for schedule(static) num_threads(num_threads)
     for (int i = 0; i < N_TUPLES; ++i) {
         const int size = layout.table_sizes[i];
         float* dst = global_weights[i].data();
         for (int j = 0; j < size; ++j) {
             float sum = 0.0f;
-            for (int t = 0; t < num_threads; ++t) {
+            for (int t = 0; t < active_threads; ++t) {
                 sum += local_nets[t].weights[i][j];
             }
             dst[j] = sum * inv;
@@ -479,7 +499,9 @@ std::pair<std::vector<int>, std::vector<int>> train_hogwild_inplace(
     float alpha,
     float p4_min,
     float p4_max,
-    int num_threads)
+    int num_threads,
+    uint64_t seed = 0,
+    uint64_t batch = 0)
 {
     if (num_threads < 1) throw std::invalid_argument("num_threads must be >= 1");
     if (episodes_per_thread < 0) throw std::invalid_argument("episodes_per_thread must be >= 0");
@@ -509,11 +531,15 @@ std::pair<std::vector<int>, std::vector<int>> train_hogwild_inplace(
 
     std::vector<std::vector<int>> thread_scores(num_threads);
     std::vector<std::vector<int>> thread_max_tiles(num_threads);
+    int active_threads = 1;
 
     #pragma omp parallel num_threads(num_threads)
     {
         int tid = omp_get_thread_num();
-        std::mt19937 rng(42 + tid * 1000);
+        #pragma omp single
+        active_threads = omp_get_num_threads();
+
+        std::mt19937 rng = make_thread_rng(seed, batch, tid);
         std::uniform_real_distribution<float> p4_dist(p4_min, p4_max);
 
         for (int ep = 0; ep < episodes_per_thread; ++ep) {
@@ -523,6 +549,8 @@ std::pair<std::vector<int>, std::vector<int>> train_hogwild_inplace(
         }
     }
 
+    thread_scores.resize(active_threads);
+    thread_max_tiles.resize(active_threads);
     global_weights = net.weights;
     return flatten_thread_results(thread_scores, thread_max_tiles);
 }
@@ -546,8 +574,11 @@ std::tuple<std::vector<std::vector<float>>, std::vector<int>, std::vector<int>> 
         tuple_len = inferred;
     }
 
+    static std::atomic<uint64_t> call_counter{0};
+    auto batch = call_counter.fetch_add(1, std::memory_order_relaxed);
     auto res = train_inplace(
-        global_weights, tuple_len, episodes_per_thread, alpha, p4_min, p4_max, num_threads
+        global_weights, tuple_len, episodes_per_thread, alpha, p4_min, p4_max,
+        num_threads, 0, batch
     );
     return {std::move(global_weights), std::move(res.first), std::move(res.second)};
 }
@@ -581,8 +612,10 @@ std::vector<int> get_table_sizes() {
 class Trainer {
 public:
     NtupleNet net;
+    uint64_t seed;
+    uint64_t batch_index = 0;
 
-    explicit Trainer(int tuple_len) : net(tuple_len) {
+    explicit Trainer(int tuple_len, uint64_t seed_ = 0) : net(tuple_len), seed(seed_) {
         init_powers(tuple_len);
     }
 
@@ -640,7 +673,7 @@ public:
     {
         auto res = train_inplace(
             net.weights, net.tuple_len, episodes_per_thread,
-            alpha, p4_min, p4_max, num_threads
+            alpha, p4_min, p4_max, num_threads, seed, batch_index++
         );
         return {std::move(res.first), std::move(res.second)};
     }
@@ -654,7 +687,7 @@ public:
     {
         auto res = train_hogwild_inplace(
             net.weights, net.tuple_len, episodes_per_thread,
-            alpha, p4_min, p4_max, num_threads
+            alpha, p4_min, p4_max, num_threads, seed, batch_index++
         );
         return {std::move(res.first), std::move(res.second)};
     }
@@ -973,7 +1006,10 @@ PYBIND11_MODULE(core, m) {
     m.def("get_tuple_len", []() { return CUR_TUPLE_LEN; });
 
     py::class_<Trainer>(m, "Trainer")
-        .def(py::init<int>(), py::arg("tuple_len"))
+        .def(
+            py::init<int, uint64_t>(),
+            py::arg("tuple_len"), py::arg("seed") = 0
+        )
         .def(
             "train", &Trainer::train,
             py::call_guard<py::gil_scoped_release>(),

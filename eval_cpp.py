@@ -32,6 +32,7 @@ if not hasattr(core, "evaluate_model"):
     )
 
 import model_io
+from config import is_standard_patterns
 
 
 REACH_TILES = (512, 1024, 2048, 4096, 8192, 16384, 32768, 65536)
@@ -152,6 +153,10 @@ def main() -> None:
         raise SystemExit(f"模型不存在：{model_path}")
 
     weights, tuple_len, patterns = model_io.load_model(model_path)
+    if not is_standard_patterns(patterns, tuple_len):
+        raise SystemExit(
+            "模型使用自定义 patterns；C++ 评测器只支持 config.py 中的标准 patterns"
+        )
     started = time.perf_counter()
     scores, max_tiles = core.evaluate_model(
         weights,

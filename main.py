@@ -10,7 +10,6 @@ import os
 import queue
 import threading
 import tkinter as tk
-from collections import Counter
 from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
@@ -29,7 +28,7 @@ if not hasattr(core, "Trainer"):
     )
 
 import model_io
-from config import patterns_for
+from config import is_standard_patterns, patterns_for
 from game_ui import run_game
 from theme import (
     ACCENT,
@@ -144,6 +143,7 @@ class MainApp:
 
         self.is_training = False
         self.stop_event = threading.Event()
+        self.training_thread: threading.Thread | None = None
         self._ui_queue: queue.Queue = queue.Queue()
         self.current_page = ""
         self.pages: dict[str, tk.Frame] = {}
@@ -165,7 +165,7 @@ class MainApp:
         self.root.bind("<Control-Key-4>", lambda _e: self.show_page("train"))
         self.root.bind("<F5>", lambda _e: self.refresh_models())
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.after(100, self._poll_ui_queue)
+        self._poll_job = self.root.after(100, self._poll_ui_queue)
 
     # ------------------------------------------------------------------
     # Theme and shell
@@ -713,7 +713,7 @@ class MainApp:
         self.total_ep_var = tk.IntVar(value=1_000_000)
         self.batch_var = tk.IntVar(value=1_000)
         self._field(fields, 0, "CPU 核心", self.cores_var, 1, 32, 5)
-        self._field(fields, 1, "总局数", self.total_ep_var, 1, 100_000_000, 12)
+        self._field(fields, 1, "本轮局数", self.total_ep_var, 1, 100_000_000, 12)
         self._field(fields, 2, "批次局数", self.batch_var, 1, 1_000_000, 10)
 
         self.hogwild_var = tk.BooleanVar(value=True)
@@ -891,7 +891,7 @@ class MainApp:
                 func(*args)
         except queue.Empty:
             pass
-        self.root.after(100, self._poll_ui_queue)
+        self._poll_job = self.root.after(100, self._poll_ui_queue)
 
     def log(self, msg: str, tag: str | None = None) -> None:
         self.log_text.configure(state=tk.NORMAL)
@@ -938,14 +938,15 @@ class MainApp:
         self.log_text.configure(state=tk.DISABLED)
         self.log("正在初始化 C++ 引擎...", "info")
 
-        threading.Thread(
+        self.training_thread = threading.Thread(
             target=self.run_training,
             args=(
                 is_new, model_path, tuple_type, cores,
                 total_eps, batch_size, self.hogwild_var.get(),
             ),
             daemon=True,
-        ).start()
+        )
+        self.training_thread.start()
 
     def stop_training(self) -> None:
         if not self.is_training:
@@ -961,6 +962,7 @@ class MainApp:
         checkpointer = model_io.AsyncCheckpointer()
         try:
             alpha = 0.001
+            base_episodes = 0
             if is_new:
                 patterns = patterns_for(tuple_type)
                 trainer = core.Trainer(tuple_type)
@@ -980,6 +982,16 @@ class MainApp:
                     return
                 trainer = core.Trainer(tuple_type)
                 trainer.set_weights_np(weights_np)
+                base_episodes = model_io.load_episode_count(model_path)
+
+            if not is_standard_patterns(patterns, tuple_type):
+                self._post_ui(
+                    self.log,
+                    "【错误】该模型使用自定义 patterns，"
+                    "C++ 训练器只支持标准 patterns。",
+                    "error",
+                )
+                return
 
             expected = [16 ** len(p) for p in patterns]
             actual = trainer.table_sizes()
@@ -1018,11 +1030,7 @@ class MainApp:
 
                 avg_score = float(np.mean(recent_scores)) if recent_scores else 0.0
                 batch_maxes = recent_max_tiles[-batch_size:]
-                if batch_maxes:
-                    most_common_max = Counter(batch_maxes).most_common(1)[0][0]
-                    real_max_tile = 2 ** most_common_max
-                else:
-                    real_max_tile = 0
+                real_max_tile = max(batch_maxes) if batch_maxes else 0
 
                 self._post_ui(
                     self.update_stats, total_done, avg_score,
@@ -1031,16 +1039,18 @@ class MainApp:
                 self._post_ui(
                     self.log,
                     f"局数: {total_done:7d} | 均分: {avg_score:7.1f} | "
-                    f"最大数众数: {real_max_tile}",
+                    f"最大方块: {real_max_tile}",
                 )
 
                 if total_done - last_save >= 500_000:
-                    save_path = f"models/model_{tuple_type}tuple_ep{total_done}.npz"
+                    cumulative = base_episodes + total_done
+                    save_path = f"models/model_{tuple_type}tuple_ep{cumulative}.npz"
                     checkpointer.submit(
                         trainer.get_weights_np(),
                         (save_path, model_io.DEFAULT_MODEL),
                         tuple_type,
                         patterns,
+                        episodes=cumulative,
                     )
                     self._post_ui(self.log, f"--> 后台保存至: {save_path}", "info")
                     last_save = total_done
@@ -1048,11 +1058,13 @@ class MainApp:
             stopped = self.stop_event.is_set()
             suffix = "interrupted" if stopped else "final"
             final_path = f"models/model_{tuple_type}tuple_{suffix}.npz"
+            cumulative = base_episodes + total_done
             checkpointer.submit(
                 trainer.get_weights_np(),
                 (final_path, model_io.DEFAULT_MODEL),
                 tuple_type,
                 patterns,
+                episodes=cumulative,
             )
             checkpointer.wait()
             self._post_ui(
@@ -1095,6 +1107,22 @@ class MainApp:
             ):
                 return
             self.stop_event.set()
+            self._set_status("正在保存...", GOLD)
+            self.root.protocol("WM_DELETE_WINDOW", lambda: None)
+            self._wait_for_training_then_close()
+            return
+        self._destroy_root()
+
+    def _wait_for_training_then_close(self) -> None:
+        if self.is_training:
+            self.root.after(100, self._wait_for_training_then_close)
+            return
+        self._destroy_root()
+
+    def _destroy_root(self) -> None:
+        if self._poll_job is not None:
+            self.root.after_cancel(self._poll_job)
+            self._poll_job = None
         self.root.destroy()
 
 

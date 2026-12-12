@@ -29,7 +29,7 @@ if not hasattr(core, "Trainer"):
     )
 
 import model_io
-from config import patterns_for
+from config import is_standard_patterns, patterns_for
 
 
 def parse_args() -> argparse.Namespace:
@@ -80,6 +80,11 @@ def load_or_create(path: str, tuple_len: int | None):
         trainer = core.Trainer(tuple_len)
         print(f"【全新训练】{tuple_len}-tuple")
 
+    if not is_standard_patterns(patterns, tuple_len):
+        raise SystemExit(
+            "模型使用自定义 patterns；C++ 训练器只支持 config.py 中的标准 patterns"
+        )
+
     expected = [16 ** len(p) for p in patterns]
     actual = trainer.table_sizes()
     if actual != expected:
@@ -90,7 +95,10 @@ def load_or_create(path: str, tuple_len: int | None):
 def save_checkpoint(trainer, tuple_len, patterns, total_episodes, args, checkpointer):
     weights = trainer.get_weights_np()
     snapshot = f"models/model_{tuple_len}tuple_ep{total_episodes}.npz"
-    checkpointer.submit(weights, (snapshot, args.model), tuple_len, patterns)
+    checkpointer.submit(
+        weights, (snapshot, args.model), tuple_len, patterns,
+        episodes=total_episodes,
+    )
     print(f"--> 后台保存: {snapshot} 和 {args.model}")
 
 
@@ -121,9 +129,10 @@ def main() -> None:
     print(f"   模型: {args.model} | alpha={args.alpha} | p4=[{args.p4_min},{args.p4_max}]")
     print("=========================================")
 
-    total_episodes = 0
-    last_save = 0
-    last_log = 0
+    start_episodes = model_io.load_episode_count(args.model)
+    total_episodes = start_episodes
+    last_save = total_episodes
+    last_log = total_episodes
     scores_history: deque[int] = deque(maxlen=max(args.log_every, 2000))
     start_time = time.time()
 
@@ -144,7 +153,8 @@ def main() -> None:
                     recent = list(scores_history)
                     avg = float(np.mean(recent)) if recent else 0.0
                     elapsed = time.time() - start_time
-                    speed = total_episodes / elapsed if elapsed > 0 else 0.0
+                    run_episodes = total_episodes - start_episodes
+                    speed = run_episodes / elapsed if elapsed > 0 else 0.0
                     print(
                         f"局数: {total_episodes:8d} | 均分: {avg:8.1f} | "
                         f"速度: {speed:7.1f} 局/秒 | 用时: {elapsed / 60:.1f} 分"

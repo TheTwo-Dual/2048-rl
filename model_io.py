@@ -77,6 +77,7 @@ def save_model(
     weights: Sequence[Sequence[float]],
     tuple_len: int,
     patterns: Optional[Sequence[Sequence[int]]] = None,
+    episodes: Optional[int] = None,
 ) -> str:
     """保存模型，返回实际写入的路径。
 
@@ -113,12 +114,17 @@ def save_model(
         "patterns": pad_patterns(patterns),
         "tuple_len": np.int64(tuple_len),
     }
+    if episodes is not None:
+        data["episodes"] = np.int64(episodes)
     for i, weight in enumerate(weights):
         data[f"w{i}"] = weight
 
-    tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}.npz"
+    # Keep the temporary name out of the *.npz model namespace. Passing an open
+    # file object also prevents numpy from appending ".npz" to the temp path.
+    tmp_path = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
     try:
-        np.savez_compressed(tmp_path, **data)
+        with open(tmp_path, "wb") as tmp_file:
+            np.savez_compressed(tmp_file, **data)
         os.replace(tmp_path, path)
     finally:
         if os.path.exists(tmp_path):
@@ -142,6 +148,7 @@ class AsyncCheckpointer:
         paths: Iterable[str],
         tuple_len: int,
         patterns: Sequence[Sequence[int]],
+        episodes: Optional[int] = None,
     ) -> None:
         unique_paths = tuple(dict.fromkeys(paths))
         if not unique_paths:
@@ -152,7 +159,7 @@ class AsyncCheckpointer:
             if previous is not None:
                 previous.result()
             self._future = self._executor.submit(
-                self._write, weights, unique_paths, tuple_len, patterns
+                self._write, weights, unique_paths, tuple_len, patterns, episodes
             )
 
     @staticmethod
@@ -161,9 +168,10 @@ class AsyncCheckpointer:
         paths: Tuple[str, ...],
         tuple_len: int,
         patterns: Sequence[Sequence[int]],
+        episodes: Optional[int] = None,
     ) -> None:
         for path in paths:
-            save_model(path, weights, tuple_len, patterns)
+            save_model(path, weights, tuple_len, patterns, episodes=episodes)
 
     def wait(self) -> None:
         with self._lock:
@@ -225,11 +233,23 @@ def load_model(
     return weights, tuple_len, patterns
 
 
+def load_episode_count(path: str) -> int:
+    """读取模型内的累计局数；旧格式或缺失时返回 0。"""
+    if not os.path.exists(path):
+        return 0
+    with np.load(path, allow_pickle=False) as data:
+        return int(data["episodes"]) if "episodes" in data.files else 0
+
+
 def list_models(model_dir: str = "models") -> list[str]:
     """按修改时间倒序列出模型文件。"""
     if not os.path.isdir(model_dir):
         return []
-    files = glob.glob(os.path.join(model_dir, "*.npz"))
+    files = [
+        path
+        for path in glob.glob(os.path.join(model_dir, "*.npz"))
+        if ".tmp-" not in os.path.basename(path)
+    ]
     files.sort(key=os.path.getmtime, reverse=True)
     return files
 

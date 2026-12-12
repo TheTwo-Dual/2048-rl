@@ -9,7 +9,7 @@
 - **界面 2.0**：深色侧边栏 + 卡片布局，Pygame 棋盘带分数、遮罩和瓷砖动画。
 - **工程**：Hogwild 共享权重训练、异步 checkpoint、原子替换写盘。
 
-当前版本：`v2.0.1.0`
+当前版本：`v2.0.2.0`
 
 ---
 
@@ -147,7 +147,7 @@ python train_cpp.py --tuple 6 --sync local
 | `--threads` | `4` | OpenMP 线程数，建议不超过物理核心数 |
 | `--sync` | `auto` | `auto` / `local` / `hogwild`；6-tuple 自动用 `hogwild` |
 | `--batch` | `50` | 每线程每轮局数；一轮总局数 = `batch * threads` |
-| `--episodes` | `0` | 总训练局数；`0` 表示无限训练 |
+| `--episodes` | `0` | 累计总训练局数；接续训练时从模型记录的局数继续，`0` 表示无限训练 |
 | `--alpha` | `0.001` | TD 学习率 |
 | `--p4-min` / `--p4-max` | `0.05` / `0.25` | 每局“出 4”概率的采样区间 |
 | `--save-every` | `20000` | 每多少局存一次 checkpoint |
@@ -356,6 +356,7 @@ C++ 搜索在 `depth >= 4` 时启用精确置换表，以 `(棋盘, 剩余深度
 |---|---|---|
 | `patterns` | `int16[n_tuples, max_len]` | pattern 定义，`-1` 为填充 |
 | `tuple_len` | `int64` | `5` 或 `6` |
+| `episodes` | `int64`（可选） | 累计训练局数，用于接续训练命名 |
 | `w0..w11` | `float32[16 ** len(pattern)]` | 12 张权重表 |
 
 读取使用 `allow_pickle=False`，不会执行模型文件中的任意代码。
@@ -373,16 +374,19 @@ C++ 搜索在 `depth >= 4` 时启用精确置换表，以 `(棋盘, 剩余深度
 python -m unittest discover -s tests -v
 ```
 
-当前 **19 个测试**，覆盖：
+当前 **26 个测试**，覆盖：
 
 - 滑动合并、四个方向移动、计分；
 - 模型保存 / 加载 / 旧格式迁移；
-- 原子替换和临时文件清理；
+- 原子替换、临时文件清理和孤儿临时文件过滤；
 - 异步 checkpoint；
 - C++ / Python pattern 一致性；
 - C++ / Python 移动与深度 1-5 搜索一致性；
 - C++ 并行模型评测的返回值、方块合法性和多线程确定性；
-- `Trainer` 接续训练、Hogwild、单线程一致性。
+- `Trainer` 接续训练、Hogwild、单线程一致性；
+- 模型累计局数元数据与接续命名；
+- 训练批次 RNG 前进、固定 seed 复现、最大方块单位和自定义 pattern 拒绝；
+- 搜索深度参数校验。
 
 如果没有编译 `core` 扩展，依赖 C++ 的测试会自动跳过；先运行：
 
@@ -450,6 +454,7 @@ pip install numpy pybind11 setuptools pygame
 
 ## 已知限制
 
+- C++ 搜索、训练和评测只支持 `config.py` 中的标准 patterns；自定义 patterns 会明确报错，不会静默用错权重。
 - 置换表只缓存精确节点，不替代剪枝；深度 6 以上仍会快速增长。
 - 6-tuple 每张表 `16^6 = 16,777,216` 个 `float32`，内存占用明显高于 5-tuple。
 - 合成出 65536 及以上方块时，查表会把 `log2 > 15` 按 15 处理；计分仍然正确。
@@ -463,6 +468,7 @@ pip install numpy pybind11 setuptools pygame
 
 | 版本 | 内容 |
 |---|---|
+| `v2.0.2.0` | 修复训练 RNG 重复、OpenMP 实际线程平均、checkpoint 临时文件、fill 模式随机落子、暂停按钮、关闭保存和接续局数 |
 | `v2.0.1.0` | 界面 2.0：深色控制台、卡片布局、游戏统计与遮罩 |
 | `v1.0.2.7` | 模型强度评测 CLI；C++ 并行自我对弈 |
 | `v1.0.2.6` | C++ Expectimax 置换表；开放深度 4/5 |

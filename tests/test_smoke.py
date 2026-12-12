@@ -74,6 +74,11 @@ class AgentTests(unittest.TestCase):
         self.assertIn(best, legal)
         self.assertIsInstance(value, float)
 
+    def test_depth_validation(self):
+        net = NTupleNetwork.for_tuple_len(5)
+        with self.assertRaises(ValueError):
+            get_best_move(Board(), net, depth=0)
+
 
 class ModelFormatTests(unittest.TestCase):
     def test_roundtrip_5tuple(self):
@@ -135,6 +140,28 @@ class ModelFormatTests(unittest.TestCase):
             self.assertEqual(
                 [name for name in os.listdir(tmp) if ".tmp-" in name], []
             )
+
+    def test_episode_metadata_roundtrip(self):
+        weights = [np.zeros(16 ** len(p), dtype=np.float32) for p in PATTERNS_5]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "episodes.npz")
+            model_io.save_model(path, weights, 5, episodes=1234)
+            self.assertEqual(model_io.load_episode_count(path), 1234)
+
+            legacy = os.path.join(tmp, "legacy.npz")
+            model_io.save_model(legacy, weights, 5)
+            self.assertEqual(model_io.load_episode_count(legacy), 0)
+
+    def test_orphan_temp_files_are_ignored(self):
+        weights = [np.zeros(16 ** len(p), dtype=np.float32) for p in PATTERNS_5]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "latest.npz")
+            model_io.save_model(path, weights, 5)
+            with open(os.path.join(tmp, "latest.npz.tmp-1-2.npz"), "wb") as f:
+                f.write(b"partial")
+
+            self.assertEqual(model_io.list_models(tmp), [path])
+            self.assertEqual(model_io.find_latest_model(tmp), path)
 
     def test_async_checkpointer(self):
         weights = [np.zeros(16 ** len(p), dtype=np.float32) for p in PATTERNS_5]
@@ -289,6 +316,32 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(local_scores, hogwild_scores)
         for a, b in zip(local.get_weights_np(), hogwild.get_weights_np()):
             np.testing.assert_array_equal(a, b)
+
+    def test_trainer_advances_rng_between_batches(self):
+        trainer = core.Trainer(5)
+        first, _ = trainer.train(2, 0.0, 0.1, 0.1, 1)
+        second, _ = trainer.train(2, 0.0, 0.1, 0.1, 1)
+        self.assertNotEqual(first, second)
+
+    def test_trainer_seed_is_reproducible(self):
+        first = core.Trainer(5, 123)
+        second = core.Trainer(5, 123)
+        self.assertEqual(
+            first.train(2, 0.001, 0.1, 0.1, 1),
+            second.train(2, 0.001, 0.1, 0.1, 1),
+        )
+
+    def test_train_max_tiles_are_actual_tiles(self):
+        _, max_tiles = core.Trainer(5).train(1, 0.001, 0.1, 0.1, 1)
+        for tile in max_tiles:
+            self.assertGreaterEqual(tile, 2)
+            self.assertEqual(tile & (tile - 1), 0)
+
+    def test_custom_patterns_rejected_by_cpp_searcher(self):
+        custom = tuple(tuple(reversed(p)) for p in PATTERNS_5)
+        net = NTupleNetwork(custom)
+        with self.assertRaises(RuntimeError):
+            Searcher(net)
 
 
 if __name__ == "__main__":

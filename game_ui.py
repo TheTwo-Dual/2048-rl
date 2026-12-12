@@ -125,13 +125,19 @@ def _panel(
 
 class GameWindow:
     def __init__(self, mode: str, model_path: str, depth: int, show_op: bool):
+        pygame.display.init()
+        pygame.font.init()
+
         self.mode = mode
         self.model_path = model_path
         self.depth = depth
         self.show_op = show_op
 
         self.net = NTupleNetwork.load(model_path)
-        self.searcher = Searcher(self.net) if hasattr(core, "Searcher") else None
+        try:
+            self.searcher = Searcher(self.net) if hasattr(core, "Searcher") else None
+        except RuntimeError:
+            self.searcher = None
         self.spawner = RandomSpawn(p4_range=(0.05, 0.25), seed=None)
 
         self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
@@ -235,12 +241,12 @@ class GameWindow:
         else:
             self.hint_dir = None
 
-    def _apply_direction(self, direction: str) -> bool:
+    def _apply_direction(self, direction: str, spawn: bool = True) -> bool:
         afterstate, _, changed = self.board.move(direction)
         if not changed:
             return False
         self.last_op = direction
-        self.board = apply_spawn(afterstate, self.spawner)
+        self.board = apply_spawn(afterstate, self.spawner) if spawn else afterstate
         self.moves += 1
         self._set_board(self.board)
         self._update_hint()
@@ -255,7 +261,7 @@ class GameWindow:
         self._set_board(self.board)
         best_dir, _ = self._choose_move()
         if best_dir is not None:
-            self._apply_direction(best_dir)
+            self._apply_direction(best_dir, spawn=False)
         self.need_player_input = True
 
     # ------------------------------------------------------------------
@@ -279,17 +285,19 @@ class GameWindow:
 
     def _handle_click(self, pos: tuple[int, int], button: int) -> None:
         if self.board.is_game_over():
-            if self.overlay_button.collidepoint(pos):
+            if self.overlay_button.collidepoint(pos) or self.new_rect.collidepoint(pos):
                 self._new_game()
-            return
-
-        if self.mode == "auto" and not self.auto_play:
-            if self.overlay_button.collidepoint(pos) or self.pause_rect.collidepoint(pos):
-                self.auto_play = True
             return
 
         if self.new_rect.collidepoint(pos):
             self._new_game()
+            return
+        if self.mode == "auto" and not self.auto_play:
+            if (
+                self.overlay_button.collidepoint(pos)
+                or self.pause_rect.collidepoint(pos)
+            ):
+                self.auto_play = True
             return
         if self.mode == "auto" and self.pause_rect.collidepoint(pos):
             self.auto_play = not self.auto_play
@@ -303,9 +311,12 @@ class GameWindow:
             x, y = pos
             if GRID_X <= x < GRID_X + 4 * TILE + 3 * GAP:
                 if GRID_Y <= y < GRID_Y + 4 * TILE + 3 * GAP:
-                    c = (x - GRID_X) // (TILE + GAP)
-                    r = (y - GRID_Y) // (TILE + GAP)
-                    self._fill_cell(r, c, 2 if button == 1 else 4)
+                    c = int((x - GRID_X) // (TILE + GAP))
+                    r = int((y - GRID_Y) // (TILE + GAP))
+                    cell_x = GRID_X + c * (TILE + GAP)
+                    cell_y = GRID_Y + r * (TILE + GAP)
+                    if x < cell_x + TILE and y < cell_y + TILE:
+                        self._fill_cell(r, c, 2 if button == 1 else 4)
 
     # ------------------------------------------------------------------
     # Drawing

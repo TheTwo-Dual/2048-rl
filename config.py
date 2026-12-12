@@ -112,6 +112,11 @@ def patterns_for(tuple_len: int) -> Tuple[Tuple[int, ...], ...]:
     raise ValueError(f"tuple_len 必须是 5 或 6，得到 {tuple_len!r}")
 
 
+def is_standard_patterns(patterns, tuple_len: int) -> bool:
+    """判断模型 patterns 是否与 C++ 内置定义一致。"""
+    return tuple(tuple(int(x) for x in p) for p in patterns) == patterns_for(tuple_len)
+
+
 @dataclass
 class ValueConfig:
     patterns: Tuple[Tuple[int, ...], ...] = DEFAULT_PATTERNS
