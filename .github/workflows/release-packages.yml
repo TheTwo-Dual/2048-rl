@@ -1,0 +1,102 @@
+name: Build release packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to upload to"
+        required: true
+        default: "v2.0.2.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy pygame pybind11 setuptools pyinstaller
+
+      - name: Build core extension
+        run: python setup.py build_ext --inplace
+
+      - name: Build portable bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force models | Out-Null
+          python -m PyInstaller --noconfirm --onedir --windowed `
+            --name 2048AI `
+            --add-data "models;models" `
+            --hidden-import=pygame `
+            --hidden-import=numpy `
+            main.py
+          New-Item -ItemType Directory -Force dist/2048AI/models | Out-Null
+          Copy-Item README.md dist/2048AI/README.md
+          Compress-Archive -Path dist/2048AI -DestinationPath 2048AI-windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 2048AI-windows-x64
+          path: 2048AI-windows-x64.zip
+
+      - name: Upload Windows release asset
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$env:RELEASE_TAG" 2048AI-windows-x64.zip --clobber
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tk8.6 tcl8.6 libxss1
+          python -m pip install --upgrade pip
+          python -m pip install numpy pygame pybind11 setuptools pyinstaller
+
+      - name: Build core extension
+        run: python setup.py build_ext --inplace
+
+      - name: Build portable bundle
+        run: |
+          mkdir -p models
+          python -m PyInstaller --noconfirm --onedir --windowed \
+            --name 2048AI \
+            --add-data "models:models" \
+            --hidden-import=pygame \
+            --hidden-import=numpy \
+            main.py
+          mkdir -p dist/2048AI/models
+          cp README.md dist/2048AI/README.md
+          tar -czf 2048AI-linux-x86_64.tar.gz -C dist 2048AI
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 2048AI-linux-x86_64
+          path: 2048AI-linux-x86_64.tar.gz
+
+      - name: Upload Linux release asset
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$RELEASE_TAG" 2048AI-linux-x86_64.tar.gz --clobber
