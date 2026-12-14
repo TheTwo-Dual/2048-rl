@@ -60,7 +60,7 @@ jobs:
         run: gh release upload "$env:RELEASE_TAG" 2048AI-windows-x64.zip --clobber
 
   linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
