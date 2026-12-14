@@ -4,7 +4,7 @@ from pybind11.setup_helpers import Pybind11Extension, build_ext
 from setuptools import setup
 
 if sys.platform == "win32":
-    compile_args = ["/O2", "/openmp"]
+    compile_args = ["/O2", "/openmp:llvm"]
     link_args = []
 else:
     compile_args = ["-O3", "-fopenmp"]
